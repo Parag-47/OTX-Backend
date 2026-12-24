@@ -14,14 +14,11 @@ import watchlistRouter from "./routes/watchlist.routes.js";
 import { globalLimiter } from "./middlewares/rateLimiter.js";
 import { errorHandler } from "./middlewares/errorHandler.js";
 
-const isProduction = process.env.NODE_ENV === "production";
-
 const cookieOptions = {
   httpOnly: true,
-  secure: isProduction, //Always Set True In Production Very Important******
-  sameSite: isProduction ? "none" : "lax",
-  // sameSite: "lax",
-  // domain: process.env.NODE_ENV === "production" ? ".onetimex.in" : undefined,   // not connected to the otx domain for now
+  secure: process.env.NODE_ENV === "production", //Always Set True In Production Very Important******
+  sameSite: "lax",
+  domain: process.env.NODE_ENV === "production" ? ".onetimex.in" : undefined,
   maxAge: 1000 * 60 * 60 * 24,
 };
 
@@ -54,38 +51,7 @@ app.use(
       process.env.NODE_ENV === "production" ? undefined : false,
   })
 );
-app.use(hpp());
-app.use(mongoSanitize());
-
-// Rate Limiting with Webhook Exemption (Cashfree + WhatsApp)
-app.use((req, res, next) => {
-  if (
-    req.path === "/api/v1/user/wallet/webhook" ||
-    req.path === "/api/v1/webhooks/whatsapp"
-  ) {
-    return next();
-  }
-  return globalLimiter(req, res, next);
-});
-
-app.use(session(sessionOptions));
-
-// Dynamic cookie adaptation for HTTPS devtunnels / Port Forwarding (e.g. mobile testing)
-app.use((req, res, next) => {
-  if (process.env.NODE_ENV !== "production") {
-    const isTunnel =
-      req.headers.host?.includes("devtunnels.ms") ||
-      req.headers.host?.includes("ngrok") ||
-      req.headers.origin?.includes("devtunnels.ms") ||
-      req.headers.origin?.includes("ngrok");
-
-    if (isTunnel && req.session && req.session.cookie) {
-      req.session.cookie.sameSite = "none";
-      req.session.cookie.secure = true;
-    }
-  }
-  next();
-});
+app.use(morgan("combined"));
 
 const rawOrigins =
   process.env.NODE_ENV === "production"
@@ -145,7 +111,36 @@ app.use(
     credentials: true,
   })
 );
-app.use(morgan("combined"));
+
+// Rate Limiting with Webhook Exemption (Cashfree + WhatsApp)
+app.use((req, res, next) => {
+  if (
+    req.path === "/api/v1/user/wallet/webhook" ||
+    req.path === "/api/v1/webhooks/whatsapp"
+  ) {
+    return next();
+  }
+  return globalLimiter(req, res, next);
+});
+
+app.use(session(sessionOptions));
+
+// Dynamic cookie adaptation for HTTPS devtunnels / Port Forwarding (e.g. mobile testing)
+app.use((req, res, next) => {
+  if (process.env.NODE_ENV !== "production") {
+    const isTunnel =
+      req.headers.host?.includes("devtunnels.ms") ||
+      req.headers.host?.includes("ngrok") ||
+      req.headers.origin?.includes("devtunnels.ms") ||
+      req.headers.origin?.includes("ngrok");
+
+    if (isTunnel && req.session && req.session.cookie) {
+      req.session.cookie.sameSite = "none";
+      req.session.cookie.secure = true;
+    }
+  }
+  next();
+});
 
 // WhatsApp Webhook Route (raw body parser mounted BEFORE global express.json() for signature verification)
 app.use(
@@ -154,6 +149,7 @@ app.use(
   whatsappRouter
 );
 
+app.use(express.urlencoded({ extended: true, limit: "16kb" }));
 app.use(
   express.json({
     limit: "16kb",
@@ -162,7 +158,8 @@ app.use(
     },
   })
 );
-app.use(express.urlencoded({ extended: true, limit: "16kb" }));
+app.use(hpp());
+app.use(mongoSanitize());
 
 app.use("/api/v1/user", userRouter);
 app.use("/api/v1/admin", adminRouter);
@@ -170,7 +167,7 @@ app.use("/api/v1/kyc", kycRouter);
 app.use("/api/v1/user/watchlist", watchlistRouter);
 
 app.get("/oauthError/:error", (req, res) => {
-  return res.send(req.params.error);
+  return res.type("text/plain").send(req.params.error);
 });
 
 app.get("/", (req, res) => {
