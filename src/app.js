@@ -14,11 +14,14 @@ import watchlistRouter from "./routes/watchlist.routes.js";
 import { globalLimiter } from "./middlewares/rateLimiter.js";
 import { errorHandler } from "./middlewares/errorHandler.js";
 
+const isProduction = process.env.NODE_ENV === "production";
+
 const cookieOptions = {
   httpOnly: true,
-  secure: process.env.NODE_ENV === "production", //Always Set True In Production Very Important******
-  sameSite: "lax",
-  domain: process.env.NODE_ENV === "production" ? ".onetimex.in" : undefined,
+  secure: isProduction, //Always Set True In Production Very Important******
+  sameSite: isProduction ? "none" : "lax",
+  // sameSite: "lax",
+  // domain: process.env.NODE_ENV === "production" ? ".onetimex.in" : undefined,   // not connected to the otx domain for now
   maxAge: 1000 * 60 * 60 * 24,
 };
 
@@ -37,14 +40,18 @@ const app = express();
 // Enable trust proxy so Express & express-rate-limit correctly recognize forwarded HTTPS/IP headers
 const trustProxy = process.env.TRUST_PROXY;
 if (trustProxy !== undefined && trustProxy !== "false" && trustProxy !== "0") {
-  app.set("trust proxy", trustProxy === "true" ? 1 : (Number(trustProxy) || trustProxy));
+  app.set(
+    "trust proxy",
+    trustProxy === "true" ? 1 : Number(trustProxy) || trustProxy
+  );
 } else if (process.env.NODE_ENV === "production") {
   app.set("trust proxy", 1);
 }
 
 app.use(
   helmet({
-    contentSecurityPolicy: process.env.NODE_ENV === "production" ? undefined : false,
+    contentSecurityPolicy:
+      process.env.NODE_ENV === "production" ? undefined : false,
   })
 );
 app.use(hpp());
@@ -82,8 +89,12 @@ app.use((req, res, next) => {
 
 const rawOrigins =
   process.env.NODE_ENV === "production"
-    ? process.env.CORS_ORIGIN || process.env.PROD_FRONTEND_ORIGIN || "https://onetimex.in"
-    : process.env.CORS_ORIGIN || process.env.DEV_FRONTEND_ORIGIN || "http://localhost:3000";
+    ? process.env.CORS_ORIGIN ||
+      process.env.PROD_FRONTEND_ORIGIN ||
+      "https://onetimex.in"
+    : process.env.CORS_ORIGIN ||
+      process.env.DEV_FRONTEND_ORIGIN ||
+      "http://localhost:3000";
 
 const allowedOrigins = rawOrigins
   .split(",")
@@ -91,13 +102,16 @@ const allowedOrigins = rawOrigins
   .filter(Boolean);
 
 if (process.env.NODE_ENV !== "production") {
-  ["http://localhost:3000", "http://localhost:5173", "http://127.0.0.1:3000", "http://127.0.0.1:5173"].forEach(
-    (devOrigin) => {
-      if (!allowedOrigins.includes(devOrigin)) {
-        allowedOrigins.push(devOrigin);
-      }
+  [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://127.0.0.1:5173",
+  ].forEach((devOrigin) => {
+    if (!allowedOrigins.includes(devOrigin)) {
+      allowedOrigins.push(devOrigin);
     }
-  );
+  });
 }
 
 const isOriginAllowed = (origin) => {
@@ -105,7 +119,9 @@ const isOriginAllowed = (origin) => {
   if (allowedOrigins.includes(origin)) return true;
   if (process.env.NODE_ENV !== "production") {
     if (
-      /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$/.test(origin) ||
+      /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$/.test(
+        origin
+      ) ||
       /^https:\/\/.*\.devtunnels\.ms$/.test(origin) ||
       /^https:\/\/.*\.ngrok(-free)?\.app$/.test(origin) ||
       /^https:\/\/.*\.ngrok\.io$/.test(origin) ||
@@ -148,7 +164,6 @@ app.use(
 );
 app.use(express.urlencoded({ extended: true, limit: "16kb" }));
 
-
 app.use("/api/v1/user", userRouter);
 app.use("/api/v1/admin", adminRouter);
 app.use("/api/v1/kyc", kycRouter);
@@ -163,8 +178,6 @@ app.get("/", (req, res) => {
     return res.status(302).redirect(process.env.PROD_FRONTEND_ORIGIN);
   return res.status(302).redirect(process.env.DEV_FRONTEND_ORIGIN);
 });
-
-
 
 // Mount Centralized Error Handler (must be at the end)
 app.use(errorHandler);
