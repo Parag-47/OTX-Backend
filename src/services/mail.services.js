@@ -4,7 +4,7 @@ import EMAIL_VERIFICATION_TEMPLATE from "../templates/verifyMail.template.js";
 import PASSWORD_RESET_TEMPLATE from "../templates/resetPasswordMail.template.js";
 import EMAIL_OTP_TEMPLATE from "../templates/emailOtp.template.js";
 import EMAIL_VERIFIED_TEMPLATE from "../templates/emailVerified.template.js";
-import { USE_HOSTED_LOGO } from "../templates/sharedStyle.js";
+import { RESOLVED_EMAIL_LOGO_PATH, USE_HOSTED_LOGO } from "../templates/sharedStyle.js";
 
 export const trustedDomains = [
   "gmail.com",
@@ -35,6 +35,8 @@ const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST,
   port: smtpPort,
   secure: smtpPort === 465,
+  pool: true,
+  maxConnections: 10,
   auth: {
     user: process.env.SMTP_ID,
     pass: process.env.SMTP_PASSWORD,
@@ -43,49 +45,32 @@ const transporter = nodemailer.createTransport({
 
 const EMAIL_TYPES = {
   EMAIL_VERIFICATION: {
-    subject: "Verify Your Email Address",
+    subject: "Verify Your Email Address - OneTimeX",
     template: EMAIL_VERIFICATION_TEMPLATE,
     text: (link) =>
-      `Verify Your Email Address\n\nPlease verify your email address by visiting the following link:\n${link}\n\nIf you did not request this, please ignore this email.`,
+      `Verify Your Email Address - OneTimeX\n\nPlease verify your email address by visiting the following link:\n${link}\n\nIf you did not request this, please ignore this email.`,
   },
   EMAIL_OTP: {
-    subject: "Your OneTimeX Email Verification Code",
+    subject: "OTP Verification Code for your email - OneTimeX",
     template: EMAIL_OTP_TEMPLATE,
     text: (otp) =>
-      `Your OneTimeX Email Verification Code\n\nYour verification code is: ${otp}\n\nThis code will expire in 10 minutes. Do not share this code with anyone.`,
+      `OTP Verification Code\n\nYour verification code for OneTimeX is:\n\n${String(otp).trim()}\n\nThis code is valid for 10 minutes. Do not share this code with anyone.`,
   },
   EMAIL_VERIFIED: {
-    subject: "Your Email Has Been Verified - OneTimeX",
+    subject: "Email Verified Successfully - OneTimeX",
     template: EMAIL_VERIFIED_TEMPLATE,
     text: (name) =>
-      `Your Email Has Been Verified - OneTimeX\n\nHello ${name || "User"},\n\nYour email address has been successfully verified on OneTimeX.`,
+      `Email Verified Successfully - OneTimeX\n\nHello ${name || "User"},\n\nYour email address has been successfully verified on OneTimeX.`,
   },
   PASSWORD_RESET: {
-    subject: "Reset Your Password",
+    subject: "Reset Your Password - OneTimeX",
     template: PASSWORD_RESET_TEMPLATE,
     text: (link) =>
-      `Reset Your Password\n\nPlease use the following link to reset your password:\n${link}\n\nIf you did not request a password reset, please ignore this email.`,
+      `Reset Your Password - OneTimeX\n\nPlease use the following link to reset your password:\n${link}\n\nIf you did not request a password reset, please ignore this email.`,
   },
 };
 
-import path from "path";
-import fs from "fs";
-import { fileURLToPath } from "url";
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Optimized (160x160, ~26KB) email logo — used only as an embedded CID fallback
-// when no hosted logo URL is available (e.g. local development).
-const primaryLogoPath = path.resolve(__dirname, "../../public/otx-email-logo.png");
-const fallbackLogoPath = path.resolve(__dirname, "../../../onetimex/public/otx-email-logo.png");
-const logoPath = USE_HOSTED_LOGO
-  ? null
-  : fs.existsSync(primaryLogoPath)
-    ? primaryLogoPath
-    : fs.existsSync(fallbackLogoPath)
-      ? fallbackLogoPath
-      : null;
+const logoPath = USE_HOSTED_LOGO ? null : RESOLVED_EMAIL_LOGO_PATH;
 
 const SENDMAIL = async (type, email, linkOrOtp) => {
   const config = EMAIL_TYPES[type];
@@ -102,8 +87,11 @@ const SENDMAIL = async (type, email, linkOrOtp) => {
       ? config.text(linkOrOtp)
       : `${config.subject}: ${linkOrOtp || ""}`.trim();
 
+  const senderEmail = (process.env.SMTP_ID || "").trim();
+  const fromAddress = senderEmail ? `"OneTimeX Security" <${senderEmail}>` : senderEmail;
+
   const mailDetails = {
-    from: process.env.SMTP_ID,
+    from: fromAddress,
     to: email,
     subject: config.subject,
     text: plainText,
@@ -114,6 +102,7 @@ const SENDMAIL = async (type, email, linkOrOtp) => {
           filename: "otx-email-logo.png",
           path: logoPath,
           cid: "otx_logo",
+          contentDisposition: "inline",
         },
       ]
       : [],

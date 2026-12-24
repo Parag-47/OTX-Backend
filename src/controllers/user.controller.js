@@ -10,16 +10,43 @@ import { Kyc } from "../models/kyc.model.js";
 import { Demat } from "../models/demat.model.js";
 import { Order } from "../models/order.model.js";
 import { Stock } from "../models/stock.model.js";
+import { getTursoChartSeries } from "../services/tursoChart.service.js";
 import { Wallet } from "../models/wallet.model.js";
 import { WalletTransaction } from "../models/walletTransaction.model.js";
-import { Counter } from "../models/counter.model.js";
 import { WithdrawalRequest } from "../models/withdrawal.model.js";
 import { AccountClosure } from "../models/accountClosure.model.js";
-import { createCashfreeOrder, verifyCashfreeSignature, cashfreeClient } from "../services/cashfree.service.js";
+import {
+  createCashfreeOrder,
+  verifyCashfreeSignature,
+  fetchCashfreeOrderPayments,
+} from "../services/cashfree.service.js";
 import { verifyCashfreeWebhookSignature } from "../utils/cashfree.utils.js";
+import {
+  markWithdrawalInTransit,
+  finalizeWithdrawalSuccess,
+  finalizeWithdrawalFailure,
+  finalizeWithdrawalReversal,
+  reconcileInFlightPayouts,
+} from "../services/withdrawalReconciliation.service.js";
+import {
+  creditDepositTransactionAtomically,
+  sweepPendingDeposits,
+  findInFlightPayment,
+} from "../services/depositReconciliation.service.js";
 import { encrypt, decrypt } from "../utils/encryption.js";
+import {
+  MIN_INVESTMENT_PAISE,
+  calculateMinimumSharesFromPaise,
+  calculateOrderPricing,
+} from "../utils/investment.utils.js";
 import { generateAndCacheOtp, verifyOtp, generateAndCacheEmailOtp, verifyEmailOtp } from "../utils/otpCache.js";
 import { logAdminAction } from "../utils/adminLogger.js";
+import {
+  generateOrderId,
+  generateWithdrawId,
+  generateDepositTxnId,
+} from "../utils/idGenerator.utils.js";
+import { withRetryableSession } from "../utils/mongoTransaction.utils.js";
 
 import { valkey } from "../db/valkey.js";
 
@@ -65,11 +92,52 @@ async function verifyAndConsumeToken(token) {
  */
 function sanitizeUser(user) {
   const userObj = user.toObject();
-  delete userObj.pin; // Replaced password with pin
+  delete userObj.pin; // Never expose PIN hash
+  delete userObj.password; // Defensive removal for legacy documents
+  delete userObj.refreshToken;
   delete userObj.__v;
+  delete userObj.updatedAt;
   delete userObj.resetPasswordTokenHash;
   delete userObj.resetPasswordExpiresAt;
   return userObj;
+}
+
+function buildSanitizedKycResponse(kyc) {
+  let panNumber = null;
+  let aadhaarNumber = null;
+
+  if (kyc.panNumber) {
+    try {
+      const dec = decrypt(kyc.panNumber);
+      if (dec && !dec.includes(":") && dec.length === 10) {
+        panNumber = dec;
+      }
+    } catch (e) {
+      console.error("Failed to decrypt panNumber:", e.message);
+      panNumber = null;
+    }
+  }
+
+  if (kyc.aadhaarLast4) {
+    // Generate masked Aadhaar (as per UIDAI compliance, we only store last 4)
+    aadhaarNumber = `XXXXXXXX${kyc.aadhaarLast4}`;
+  }
+
+  return {
+    _id: kyc._id,
+    panNumber,
+    panVerified: kyc.panVerified || false,
+    panName: kyc.panName || null,
+    aadhaarNumber,
+    aadhaarLast4: kyc.aadhaarLast4 || null,
+    aadhaarVerified: kyc.aadhaarVerified || false,
+    aadhaarName: kyc.aadhaarName || null,
+    address: kyc.address || null,
+    bankVerified: kyc.bankVerified || false,
+    bankName: kyc.bankName || null,
+    bankRegisteredName: kyc.bankRegisteredName || kyc.accountHolderName || null,
+    isVerified: (kyc.panVerified && kyc.aadhaarVerified) || false,
+  };
 }
 
 /**
@@ -135,7 +203,7 @@ async function googleAuthCallback(req, res) {
 
     const existingUser = await User.findOne({ email: googleUser.email });
     if (existingUser) {
-      if (existingUser.role === "admin") {
+      if (["admin", "executive_admin"].includes(existingUser.role)) {
         throw new ApiError(403, "Admins must login using phone and PIN only.");
       }
 
@@ -368,8 +436,9 @@ const login = asyncHandler(async (req, res) => {
   req.session.userId = user._id;
   await valkey.set(`user_session:${user._id}`, req.sessionID);
 
-  if (user.role === "admin") {
-    await logAdminAction(req, user._id, "LOGIN", "Admin logged in via PIN");
+  if (["admin", "executive_admin"].includes(user.role)) {
+    const roleLabel = user.role === "admin" ? "Super Admin" : "Executive Admin";
+    await logAdminAction(req, user._id, "LOGIN", `${roleLabel} logged in via PIN`);
   }
 
   await new Promise((resolve, reject) => {
@@ -397,7 +466,7 @@ const loginOtp = asyncHandler(async (req, res) => {
     await user.save();
   }
 
-  if (user.role === "admin") {
+  if (["admin", "executive_admin"].includes(user.role)) {
     throw new ApiError(403, "Admins must login using phone and PIN only.");
   }
 
@@ -696,8 +765,8 @@ const getFullProfile = asyncHandler(async (req, res) => {
 
   // Fetch user, their profile, and active orders in parallel
   const [user, profile, orders] = await Promise.all([
-    User.findById(userId).select("-__v -password"),
-    Profile.findOne({ userId }).select("-__v"),
+    User.findById(userId).select("-__v -password -pin -refreshToken"),
+    Profile.findOne({ userId }).select("gender dateOfBirth fathersName incomeRange -_id"),
     Order.find({ userId, status: { $ne: "rejected" } }).select("quantity pricePerShare").lean()
   ]);
 
@@ -711,6 +780,7 @@ const getFullProfile = asyncHandler(async (req, res) => {
       {
         // Account-level fields
         _id: user._id,
+        customerId: user.customerId || null,
         name: user.name,
         email: user.email,
         phone: user.phone,
@@ -749,7 +819,7 @@ const updateProfile = asyncHandler(async (req, res) => {
   const profile = await Profile.findOneAndUpdate(
     { userId },
     { $set: update },
-    { new: true, upsert: true, runValidators: true, select: "-__v" }
+    { new: true, upsert: true, runValidators: true, select: "-__v -userId -updatedAt" }
   );
 
   if (!profile) throw new ApiError(500, "Failed to update profile!");
@@ -774,44 +844,8 @@ const getKycDetails = asyncHandler(async (req, res) => {
     );
   }
 
-  let panNumber = null;
-  let aadhaarNumber = null;
-
-  if (kyc.panNumber) {
-    try {
-      const dec = decrypt(kyc.panNumber);
-      if (dec && !dec.includes(":") && dec.length === 10) {
-        panNumber = dec;
-      }
-    } catch (e) {
-      console.error("Failed to decrypt panNumber:", e.message);
-      panNumber = null;
-    }
-  }
-
-  if (kyc.aadhaarLast4) {
-    // Generate masked Aadhaar (as per UIDAI compliance, we only store last 4)
-    aadhaarNumber = `XXXXXXXX${kyc.aadhaarLast4}`;
-  }
-
-  const sanitizedKyc = {
-    _id: kyc._id,
-    panNumber,
-    panVerified: kyc.panVerified || false,
-    panName: kyc.panName || null,
-    aadhaarNumber,
-    aadhaarLast4: kyc.aadhaarLast4 || null,
-    aadhaarVerified: kyc.aadhaarVerified || false,
-    aadhaarName: kyc.aadhaarName || null,
-    address: kyc.address || null,
-    bankVerified: kyc.bankVerified || false,
-    bankName: kyc.bankName || null,
-    bankRegisteredName: kyc.bankRegisteredName || kyc.accountHolderName || null,
-    isVerified: (kyc.panVerified && kyc.aadhaarVerified) || false,
-  };
-
   return res.status(200).json(
-    new ApiResponse(200, true, "KYC fetched successfully", sanitizedKyc)
+    new ApiResponse(200, true, "KYC fetched successfully", buildSanitizedKycResponse(kyc))
   );
 });
 
@@ -821,19 +855,23 @@ const getKycDetails = asyncHandler(async (req, res) => {
  */
 const updateKycDetails = asyncHandler(async (req, res) => {
   const userId = req.user?._id || req.session?.userId;
-  const { panNumber, aadhaarNumber, address, accountNumber, ifscCode, accountHolderName, bankName } = req.body;
+  const { address, accountNumber, ifscCode, accountHolderName, bankName } = req.body;
+
+  if (
+    accountNumber !== undefined ||
+    ifscCode !== undefined ||
+    accountHolderName !== undefined ||
+    bankName !== undefined
+  ) {
+    throw new ApiError(
+      403,
+      "Direct unverified bank updates are disabled. Please verify your bank account via KYC verification."
+    );
+  }
 
   const update = {};
 
   if (address !== undefined) update.address = address;
-  if (accountHolderName !== undefined) update.accountHolderName = accountHolderName.trim();
-  if (bankName !== undefined) update.bankName = bankName.trim();
-
-  // Encrypt sensitive fields before saving (findOneAndUpdate bypasses pre-save hooks)
-  if (accountNumber !== undefined) update.accountNumber = encrypt(accountNumber);
-  if (ifscCode !== undefined) update.ifscCode = encrypt(ifscCode.toUpperCase().trim());
-
-
 
   if (Object.keys(update).length === 0) {
     throw new ApiError(400, "No valid fields provided to update!");
@@ -847,14 +885,8 @@ const updateKycDetails = asyncHandler(async (req, res) => {
 
   if (!kyc) throw new ApiError(500, "Failed to update KYC details!");
 
-  // Return the decrypted values to the frontend
-  if (kyc.panNumber) kyc.panNumber = decrypt(kyc.panNumber);
-  if (kyc.aadhaarLast4) kyc.aadhaarNumber = `XXXXXXXX${kyc.aadhaarLast4}`;
-  if (kyc.accountNumber) kyc.accountNumber = decrypt(kyc.accountNumber);
-  if (kyc.ifscCode) kyc.ifscCode = decrypt(kyc.ifscCode);
-
   return res.status(200).json(
-    new ApiResponse(200, true, "KYC details updated successfully!", kyc)
+    new ApiResponse(200, true, "KYC details updated successfully!", buildSanitizedKycResponse(kyc))
   );
 });
 
@@ -865,7 +897,7 @@ const updateKycDetails = asyncHandler(async (req, res) => {
 const getDematDetails = asyncHandler(async (req, res) => {
   const userId = req.session.userId;
 
-  const demat = await Demat.findOne({ userId }).select("-__v -createdAt -updatedAt").lean();
+  const demat = await Demat.findOne({ userId }).select("-__v -userId -createdAt -updatedAt").lean();
 
   if (!demat) {
     return res.status(200).json(
@@ -919,7 +951,7 @@ const updateDematDetails = asyncHandler(async (req, res) => {
   const demat = await Demat.findOneAndUpdate(
     { userId },
     { $set: update },
-    { new: true, upsert: true, runValidators: true, select: "-__v -createdAt -updatedAt" }
+    { new: true, upsert: true, runValidators: true, select: "-__v -userId -createdAt -updatedAt" }
   ).lean();
 
   if (!demat) throw new ApiError(500, "Failed to update Demat details!");
@@ -947,7 +979,7 @@ const updateDematDetails = asyncHandler(async (req, res) => {
 const getBankDetails = asyncHandler(async (req, res) => {
   const userId = req.session.userId;
 
-  const bank = await Kyc.findOne({ userId }).select("accountNumber ifscCode accountHolderName bankName bankVerified").lean();
+  const bank = await Kyc.findOne({ userId }).select("accountNumber ifscCode accountHolderName bankName bankVerified -_id").lean();
 
   if (!bank) {
     return res.status(200).json(
@@ -957,9 +989,10 @@ const getBankDetails = asyncHandler(async (req, res) => {
 
   if (bank.accountNumber) {
     try {
-      bank.accountNumber = decrypt(bank.accountNumber);
+      const decryptedAcc = decrypt(bank.accountNumber);
+      bank.accountNumber = decryptedAcc ? `••••••••${decryptedAcc.slice(-4)}` : null;
     } catch (e) {
-      // Legacy plain text fallback
+      bank.accountNumber = `••••••••${String(bank.accountNumber).slice(-4)}`;
     }
   }
 
@@ -978,42 +1011,12 @@ const getBankDetails = asyncHandler(async (req, res) => {
 
 /**
  * PUT /api/v1/user/bank
- * Add or update bank details, encrypting the account number before storing.
+ * Disabled for unverified overwrites: bank updates must use PIN-gated removal + Cashfree Penny Drop KYC.
  */
-const updateBankDetails = asyncHandler(async (req, res) => {
-  const userId = req.session.userId;
-  const { accountNumber, ifscCode, accountHolderName, bankName } = req.body;
-
-  const update = {
-    accountNumber: encrypt(accountNumber),
-    ifscCode: encrypt(ifscCode.toUpperCase().trim()),
-  };
-
-  if (accountHolderName !== undefined) {
-    update.accountHolderName = accountHolderName.trim();
-  }
-  if (bankName !== undefined) {
-    update.bankName = bankName.trim();
-  }
-
-  const bank = await Kyc.findOneAndUpdate(
-    { userId },
-    { $set: update },
-    { new: true, upsert: true, runValidators: true, select: "accountNumber ifscCode accountHolderName bankName bankVerified" }
-  ).lean();
-
-  if (!bank) throw new ApiError(500, "Failed to update bank details!");
-
-  if (bank.accountNumber) {
-    bank.accountNumber = decrypt(bank.accountNumber);
-  }
-
-  if (bank.ifscCode) {
-    bank.ifscCode = decrypt(bank.ifscCode);
-  }
-
-  return res.status(200).json(
-    new ApiResponse(200, true, "Bank details updated successfully!", bank)
+const updateBankDetails = asyncHandler(async (_req, _res) => {
+  throw new ApiError(
+    403,
+    "Direct unverified bank updates are disabled. Please remove your bank account with PIN and verify your new bank via KYC."
   );
 });
 
@@ -1040,10 +1043,14 @@ const createOrder = asyncHandler(async (req, res) => {
     throw new ApiError(400, "KYC check failed. You must complete verified KYC (PAN and Aadhaar) before placing orders.");
   }
 
-  // 3. Verify complete Bank mapping
+  // 3. Verify complete verified Bank mapping
   const bank = await Kyc.findOne({ userId });
-  if (!bank || !bank.accountNumber || !bank.ifscCode) {
-    throw new ApiError(400, "Bank mapping failed. You must register your bank details (Account Number and IFSC) before placing orders.");
+  if (!bank || !bank.bankVerified || !bank.accountNumber || !bank.ifscCode) {
+    throw new ApiError(400, "Bank verification failed. You must complete bank verification before placing orders.");
+  }
+
+  if (!Number.isInteger(quantity) || quantity < 1) {
+    throw new ApiError(400, "Order quantity must be a positive whole number.");
   }
 
   // 4. Fetch Stock to verify pricing and available quantity
@@ -1054,43 +1061,49 @@ const createOrder = asyncHandler(async (req, res) => {
     throw new ApiError(400, "This stock is currently not active for trading.");
   }
 
+  if (!Number.isInteger(stock.currentPrice) || stock.currentPrice <= 0) {
+    throw new ApiError(400, "This stock does not have a valid share price for trading.");
+  }
+
+  // 4a. Server-side ₹1,00,000 minimum investment enforcement (Zero trust on frontend)
+  const minRequiredShares = calculateMinimumSharesFromPaise(stock.currentPrice);
+  if (!minRequiredShares) {
+    throw new ApiError(400, "Unable to calculate minimum shares for this stock price.");
+  }
+
+  if (stock.availableQuantity < minRequiredShares) {
+    throw new ApiError(
+      400,
+      `Insufficient stock supply. At least ${minRequiredShares} shares are required for the ₹1,00,000 minimum investment, but only ${stock.availableQuantity} shares are available.`
+    );
+  }
+
+  const baseAmount = quantity * stock.currentPrice;
+  if (!Number.isSafeInteger(baseAmount)) {
+    throw new ApiError(400, "Order quantity is too large.");
+  }
+
+  if (quantity < minRequiredShares || baseAmount < MIN_INVESTMENT_PAISE) {
+    const formattedPrice = (stock.currentPrice / 100).toLocaleString("en-IN", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    throw new ApiError(
+      400,
+      `Minimum investment is ₹1,00,000. You must buy at least ${minRequiredShares} shares of ${stock.name} (₹${formattedPrice} / share).`
+    );
+  }
+
   if (stock.availableQuantity < quantity) {
     throw new ApiError(400, `Insufficient stock quantity. Only ${stock.availableQuantity} shares are available.`);
   }
 
-  // 4b. Verify Wallet Balance
-  const baseAmount = quantity * stock.currentPrice;
-  const baseAmountInRupees = baseAmount / 100;
+  // 4b. Verify Wallet Balance & Compute Authoritative Pricing in Paise
+  const { transactionFee, gst, totalPayable } = calculateOrderPricing(quantity, stock.currentPrice);
 
-  // Calculate dynamic fee percentage based on slabs
-  let feePercentage = 2.0;
-  if (baseAmountInRupees <= 200000) feePercentage = 2.0;
-  else if (baseAmountInRupees <= 300000) feePercentage = 1.9;
-  else if (baseAmountInRupees <= 400000) feePercentage = 1.8;
-  else if (baseAmountInRupees <= 500000) feePercentage = 1.7;
-  else {
-    const excess = baseAmountInRupees - 500000;
-    const slabIndex = Math.ceil(excess / 100000);
-    const rate = 1.70 - (slabIndex * 0.01);
-    feePercentage = Math.max(rate, 1.65);
-  }
-
-  const transactionFee = Math.round(baseAmount * (feePercentage / 100));
-  const gst = Math.round(transactionFee * 0.18);
-  const totalPayable = baseAmount + transactionFee + gst;
-
-  // 5. Start MongoDB ACID Transaction for all writes
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
-    // Generate custom sequential Order ID atomically within session
-    const counter = await Counter.findByIdAndUpdate(
-      'orderId',
-      { $inc: { seq: 1 } },
-      { new: true, upsert: true, session }
-    );
-    const customOrderId = `OTX${1000 + counter.seq}`;
+  // 5. Execute MongoDB ACID Transaction with retry on transient write conflicts (lock-free orderId)
+  const order = await withRetryableSession(async (session) => {
+    const customOrderId = generateOrderId();
 
     // 6. Deduct wallet (atomic within session)
     const updatedWallet = await Wallet.findOneAndUpdate(
@@ -1102,18 +1115,23 @@ const createOrder = asyncHandler(async (req, res) => {
       throw new ApiError(400, "Insufficient wallet balance to complete this order.");
     }
 
-    // 7. Deduct stock (atomic within session)
+    // 7. Deduct stock atomically, locking price and active status against concurrent admin updates
     const updatedStock = await Stock.findOneAndUpdate(
-      { _id: stockId, availableQuantity: { $gte: quantity } },
+      {
+        _id: stockId,
+        isActive: true,
+        currentPrice: stock.currentPrice,
+        availableQuantity: { $gte: quantity },
+      },
       { $inc: { availableQuantity: -quantity } },
       { new: true, session }
     );
     if (!updatedStock) {
-      throw new ApiError(400, "Stock sold out or insufficient quantity available during processing.");
+      throw new ApiError(409, "Stock price, status, or available quantity changed during processing. Please review and try again.");
     }
 
     // 8. Both Wallet and Stock succeeded, create the Order document safely
-    const [order] = await Order.create(
+    const [createdOrder] = await Order.create(
       [
         {
           userId,
@@ -1132,36 +1150,30 @@ const createOrder = asyncHandler(async (req, res) => {
       [
         {
           userId,
-          transactionId: `PAY_${order._id}`,
+          transactionId: `PAY_${createdOrder._id}`,
           depositAmount: 0,
           gatewayFee: 0,
           gst: 0,
           totalAmount: totalPayable,
           type: "payment",
           status: "success",
-          paymentDetails: { orderId: order._id },
+          paymentDetails: { orderId: createdOrder._id },
         },
       ],
       { session }
     );
 
-    await session.commitTransaction();
+    return { commit: true, payload: createdOrder };
+  });
 
-    // 10. Populate stock details for the client response
-    const populatedOrder = await Order.findById(order._id)
-      .populate("stockId", "name logo sector");
+  // 10. Populate stock details for the client response (exclude internal fields)
+  const populatedOrder = await Order.findById(order._id)
+    .select("-userId -__v -updatedAt")
+    .populate("stockId", "name logo sector");
 
-    return res.status(201).json(
-      new ApiResponse(201, true, "Order initiated successfully! Awaiting admin approval.", populatedOrder)
-    );
-  } catch (error) {
-    if (session.inTransaction()) {
-      await session.abortTransaction();
-    }
-    throw error;
-  } finally {
-    session.endSession();
-  }
+  return res.status(201).json(
+    new ApiResponse(201, true, "Order initiated successfully! Awaiting admin approval.", populatedOrder)
+  );
 });
 
 /**
@@ -1171,7 +1183,7 @@ const createOrder = asyncHandler(async (req, res) => {
 const getUserOrders = asyncHandler(async (req, res) => {
   const userId = req.session.userId;
   const orders = await Order.find({ userId })
-    .populate("stockId", "name logo ipoExpected currentPrice")
+    .populate("stockId", "name logo sector ipoExpected currentPrice availableQuantity")
     .sort({ createdAt: -1 });
 
   const responseOrders = orders.map(order => ({
@@ -1181,8 +1193,10 @@ const getUserOrders = asyncHandler(async (req, res) => {
       _id: order.stockId?._id,
       name: order.stockId?.name,
       logo: order.stockId?.logo,
+      sector: order.stockId?.sector,
       ipoExpected: order.stockId?.ipoExpected,
       currentPrice: order.stockId?.currentPrice,
+      availableQuantity: order.stockId?.availableQuantity,
     },
     quantity: order.quantity,
     pricePerShare: order.pricePerShare,
@@ -1195,7 +1209,7 @@ const getUserOrders = asyncHandler(async (req, res) => {
     refundAmount: order.refundAmount,
   }));
 
-  return res .status(200).json(
+  return res.status(200).json(
     new ApiResponse(200, true, "User orders fetched successfully!", responseOrders)
   );
 });
@@ -1206,7 +1220,7 @@ const getUserOrders = asyncHandler(async (req, res) => {
  */
 const getPortfolioSummary = asyncHandler(async (req, res) => {
   const userId = req.session.userId;
-  
+
   const orders = await Order.find({ userId })
     .populate("stockId", "currentPrice")
     .lean();
@@ -1230,23 +1244,10 @@ const getPortfolioSummary = asyncHandler(async (req, res) => {
 
     if (order.status === "approved") {
       approvedOrders++;
-      // Use stored totalPayable if available, otherwise recompute
-      const paid = order.totalPayable || (() => {
-        const base = order.quantity * order.pricePerShare;
-        const baseInRupees = base / 100;
-        let feePercentage = 2.0;
-        if (baseInRupees <= 200000) feePercentage = 2.0;
-        else if (baseInRupees <= 300000) feePercentage = 1.9;
-        else if (baseInRupees <= 400000) feePercentage = 1.8;
-        else if (baseInRupees <= 500000) feePercentage = 1.7;
-        else {
-          const excess = baseInRupees - 500000;
-          const slabIndex = Math.ceil(excess / 100000);
-          feePercentage = Math.max(1.70 - slabIndex * 0.01, 1.65);
-        }
-        const fee = Math.round(base * (feePercentage / 100));
-        return base + fee + Math.round(fee * 0.18);
-      })();
+      // Use stored totalPayable if available, otherwise recompute with shared integer-bps helper
+      const paid =
+        order.totalPayable ??
+        calculateOrderPricing(order.quantity, order.pricePerShare).totalPayable;
       approvedInvested += paid;
 
       const currentMarketPrice = order.stockId?.currentPrice || order.pricePerShare;
@@ -1255,20 +1256,9 @@ const getPortfolioSummary = asyncHandler(async (req, res) => {
 
     if (order.status === "pending") {
       pendingOrders++;
-      const base = order.quantity * order.pricePerShare;
-      const baseInRupees = base / 100;
-      let feePercentage = 2.0;
-      if (baseInRupees <= 200000) feePercentage = 2.0;
-      else if (baseInRupees <= 300000) feePercentage = 1.9;
-      else if (baseInRupees <= 400000) feePercentage = 1.8;
-      else if (baseInRupees <= 500000) feePercentage = 1.7;
-      else {
-        const excess = baseInRupees - 500000;
-        const slabIndex = Math.ceil(excess / 100000);
-        feePercentage = Math.max(1.70 - slabIndex * 0.01, 1.65);
-      }
-      const fee = Math.round(base * (feePercentage / 100));
-      pendingPayable += (order.totalPayable || (base + fee + Math.round(fee * 0.18)));
+      pendingPayable +=
+        order.totalPayable ??
+        calculateOrderPricing(order.quantity, order.pricePerShare).totalPayable;
     }
   });
 
@@ -1319,24 +1309,14 @@ const getOrderDetails = asyncHandler(async (req, res) => {
     throw new ApiError(404, "Order not found");
   }
 
-  // Compute fee breakdown (same slab logic as order.model.js virtuals)
-  const baseAmount = order.quantity * order.pricePerShare;
-  const baseAmountInRupees = baseAmount / 100;
-
-  let feePercentage = 2.0;
-  if (baseAmountInRupees <= 200000) feePercentage = 2.0;
-  else if (baseAmountInRupees <= 300000) feePercentage = 1.9;
-  else if (baseAmountInRupees <= 400000) feePercentage = 1.8;
-  else if (baseAmountInRupees <= 500000) feePercentage = 1.7;
-  else {
-    const excess = baseAmountInRupees - 500000;
-    const slabIndex = Math.ceil(excess / 100000);
-    feePercentage = Math.max(1.70 - slabIndex * 0.01, 1.65);
-  }
-
-  const transactionFee = Math.round(baseAmount * (feePercentage / 100));
-  const gst = Math.round(transactionFee * 0.18);
-  const totalPayable = baseAmount + transactionFee + gst;
+  // Compute fee breakdown using shared integer-bps pricing helper (same as order.model.js virtuals)
+  const {
+    baseAmount,
+    feePercentage,
+    transactionFee,
+    gst,
+    totalPayable,
+  } = calculateOrderPricing(order.quantity, order.pricePerShare);
   const refundAmount = order.status === "rejected" ? totalPayable : 0;
 
   // Build a clean, production-ready response
@@ -1381,6 +1361,12 @@ const getOrderDetails = asyncHandler(async (req, res) => {
 const getWalletBalance = asyncHandler(async (req, res) => {
   const userId = req.session.userId;
 
+  // Reconcile any in-flight payouts and overdue pending deposits (time-budgeted so wallet reads never stall)
+  await Promise.allSettled([
+    reconcileInFlightPayouts({ userId }, { maxDurationMs: 1200 }),
+    sweepPendingDeposits({ userId, limit: 5, maxDurationMs: 1200 }),
+  ]);
+
   let wallet = await Wallet.findOne({ userId });
   if (!wallet) {
     wallet = await Wallet.create({ userId, balance: 0 });
@@ -1397,10 +1383,10 @@ const getWalletBalance = asyncHandler(async (req, res) => {
     return sum + (total || 0);
   }, 0);
 
-  // 2. Pending or processing withdrawals (funds in transit to user's bank)
+  // 2. Pending, approved (bank transit), or manual processing withdrawals
   const pendingWithdrawals = await WithdrawalRequest.find({
     userId,
-    status: { $in: ["Pending", "Processing", "pending", "processing"] },
+    status: { $in: ["Pending", "Approved", "Processing", "pending", "processing"] },
   });
   const pendingWithdrawalsTotal = pendingWithdrawals.reduce(
     (sum, w) => sum + (w.amount || 0),
@@ -1462,8 +1448,8 @@ const initiateDeposit = asyncHandler(async (req, res) => {
   const userId = req.session.userId;
   const { amount } = req.body; // Net amount the user wants to add to wallet (in Paise)
 
-  if (!amount || amount <= 0) {
-    throw new ApiError(400, "Deposit amount must be greater than 0");
+  if (!amount || !Number.isInteger(amount) || amount < 1000) {
+    throw new ApiError(400, "Minimum deposit amount is ₹10.");
   }
 
   // 1. Fetch user info
@@ -1482,27 +1468,41 @@ const initiateDeposit = asyncHandler(async (req, res) => {
   // totalAmount = amount
   const totalAmount = amount;
 
-  // 3. Generate a unique transaction ID
-  const transactionId = `TXN_${Date.now()}_${crypto.randomInt(1000, 9999)}`;
+  // 3. Generate a unique lock-free transaction ID
+  const transactionId = generateDepositTxnId();
 
   // Convert totalAmount to Rupees string with 2 decimal places for Cashfree
   const totalAmountInRupees = (totalAmount / 100).toFixed(2);
 
-  // 4. Create Cashfree Order
+  // 4. Create Cashfree Order using an explicit >15m expiry timestamp
+  const requestedExpiresAt = new Date(Date.now() + 16 * 60 * 1000);
   let cashfreeOrder;
   try {
-    cashfreeOrder = await createCashfreeOrder(transactionId, totalAmountInRupees, {
-      id: user._id,
-      phone: user.phone,
-      email: user.email,
-      name: user.name
-    });
+    cashfreeOrder = await createCashfreeOrder(
+      transactionId,
+      totalAmountInRupees,
+      {
+        id: user._id,
+        phone: user.phone,
+        email: user.email,
+        name: user.name
+      },
+      requestedExpiresAt
+    );
   } catch (error) {
     console.error("Cashfree order creation error:", error.response?.data || error.message);
     throw new ApiError(500, `Payment gateway integration error: ${error.response?.data?.message || error.message}`);
   }
 
-  // 5. Save pending transaction in db
+  const parsedGatewayExpiry = cashfreeOrder?.order_expiry_time
+    ? new Date(cashfreeOrder.order_expiry_time)
+    : null;
+  const expiresAt =
+    parsedGatewayExpiry && !Number.isNaN(parsedGatewayExpiry.getTime())
+      ? parsedGatewayExpiry
+      : requestedExpiresAt;
+
+  // 5. Save pending transaction in db with strict 16-min expiry window (>15m Cashfree minimum)
   await WalletTransaction.create({
     userId,
     transactionId,
@@ -1512,9 +1512,13 @@ const initiateDeposit = asyncHandler(async (req, res) => {
     totalAmount,
     type: "deposit",
     status: "pending",
+    expiresAt,
   });
 
-
+  const cashfreeMode =
+    (process.env.CASHFREE_ENV || "").toLowerCase().trim() === "production"
+      ? "production"
+      : "sandbox";
 
   return res.status(201).json(
     new ApiResponse(201, true, "Deposit initiated successfully!", {
@@ -1523,6 +1527,8 @@ const initiateDeposit = asyncHandler(async (req, res) => {
       gatewayFee,
       gst,
       totalAmount,
+      expiresAt,
+      cashfreeMode,
       paymentSessionId: cashfreeOrder.payment_session_id,
       paymentLink: cashfreeOrder.payment_link
     })
@@ -1531,32 +1537,38 @@ const initiateDeposit = asyncHandler(async (req, res) => {
 
 /**
  * POST /api/v1/user/wallet/webhook
- * Securely verify and handle Cashfree PG webhooks (Idempotent + verified amounts).
+ * Securely verify and handle Cashfree PG (2023-08-01) and Payouts V2 (2024-01-01) webhooks.
+ * Deployment must configure Cashfree Payouts webhooks for V2 (header HMAC over rawBody).
  */
 const handleCashfreeWebhook = asyncHandler(async (req, res) => {
   const signature = req.headers["x-webhook-signature"];
   const timestamp = req.headers["x-webhook-timestamp"];
   const rawBodyString = req.rawBody ? req.rawBody.toString("utf8") : "";
-  const { data, type } = req.body;
+  const { data } = req.body;
+  // Cashfree PG (2023-08-01) and Payouts V2 (2024-01-01) send top-level `type`
+  const type = req.body?.type;
 
-  // ── Guard: ignore payloads with no type ─────────────────────────
-  if (!type) {
-    return res.status(200).json({ success: true, message: "Ignored: no type" });
+  // ── Guard: ignore payloads with no event type ───────────────────
+  if (typeof type !== "string" || !type) {
+    return res.status(200).json({ success: true, message: "Ignored: no event type" });
   }
 
   // ── Timestamp Replay Attack Protection ──────────────────────────
   // Reject webhooks older/newer than 5 minutes — prevents replay attacks
-  const webhookAge = Math.floor(Date.now() / 1000) - parseInt(timestamp || "0");
-  const isStale = Math.abs(webhookAge) > 300;
+  // Cashfree sends x-webhook-timestamp in ms (13 digits); normalize both s and ms to seconds
+  const parsedTs = Number(timestamp || 0);
+  const tsSeconds = parsedTs > 1e12 ? Math.floor(parsedTs / 1000) : parsedTs;
+  const webhookAge = Math.floor(Date.now() / 1000) - tsSeconds;
+  const isStale = !parsedTs || Math.abs(webhookAge) > 300;
 
-  if (isStale && process.env.NODE_ENV !== "development") {
+  if (isStale) {
     console.warn(`Stale webhook rejected: ${webhookAge}s old | type: ${type}`);
     return res.status(200).json({ success: true, message: "Stale webhook ignored" });
   }
 
   // ── Smart Signature Routing ──────────────────────────────────────
-  // Payout webhooks use CASHFREE_PAYOUT_SECRET
-  // Deposit webhooks use CASHFREE_SECRET_KEY
+  // Payouts V2 webhooks use CASHFREE_PAYOUT_SECRET (x-webhook-signature + x-webhook-timestamp)
+  // Deposit webhooks use CASHFREE_SECRET_KEY (x-webhook-signature + x-webhook-timestamp)
   const isPayoutWebhook = type.startsWith("TRANSFER_");
   let isSignatureValid = false;
 
@@ -1570,36 +1582,33 @@ const handleCashfreeWebhook = asyncHandler(async (req, res) => {
     );
   }
 
-  // Return 200 even on invalid signature — prevents Cashfree retry storm
-  if (!isSignatureValid && process.env.NODE_ENV !== "development") {
+  // Never bypass signature verification; return 200 to prevent Cashfree retry storm
+  if (!isSignatureValid) {
     console.warn(`Invalid signature for webhook type: ${type}`);
     return res.status(200).json({ success: true, message: "Invalid signature. Ignored." });
   }
 
   // ===========================================================================
-  // PAYOUT WEBHOOK
+  // PAYOUT WEBHOOK (Cashfree Payouts V2 / 2024-01-01 schema only)
   // ===========================================================================
   if (isPayoutWebhook) {
-    const transferData = data?.transfer || {};
-    const transferId = transferData.transferId || transferData.transfer_id;
+    const transferData = data?.transfer || data;
+    const transferId =
+      transferData && typeof transferData === "object"
+        ? transferData.transfer_id
+        : null;
 
     if (!transferId) {
       return res.status(200).json({ success: true, message: "Invalid payout payload" });
     }
 
-    const cashfreeRefId = transferData.referenceId
-      || transferData.reference_id
-      || null;
+    const utr = transferData.transfer_utr || transferData.bank_reference || null;
+    const cashfreeRefId = transferData.cf_transfer_id || null;
 
     // Fetch withdrawal record
     const withdrawal = await WithdrawalRequest.findOne({ withdrawId: transferId });
     if (!withdrawal) {
       return res.status(200).json({ success: true, message: "Withdrawal not found" });
-    }
-
-    // Idempotency guard — already finalized
-    if (withdrawal.status === "Completed" || withdrawal.status === "Rejected") {
-      return res.status(200).json({ success: true, message: "Already finalized. Ignored." });
     }
 
     // Safety guard — webhook arrived before admin approved
@@ -1608,85 +1617,88 @@ const handleCashfreeWebhook = asyncHandler(async (req, res) => {
       return res.status(200).json({ success: true, message: "Not approved yet. Ignored." });
     }
 
-    // ── TRANSFER_SUCCESS / TRANSFER_COMPLETED ─────────────────────
-    if (type === "TRANSFER_SUCCESS" || type === "TRANSFER_COMPLETED") {
-      await WithdrawalRequest.findByIdAndUpdate(withdrawal._id, {
-        status: "Completed",     // money confirmed in user's bank
-        utrNumber: cashfreeRefId // real bank UTR from Cashfree
+    // ── TRANSFER_SUCCESS / TRANSFER_COMPLETED / TRANSFER_ACKNOWLEDGED ─
+    if (
+      type === "TRANSFER_SUCCESS" ||
+      type === "TRANSFER_COMPLETED" ||
+      type === "TRANSFER_ACKNOWLEDGED"
+    ) {
+      const transferStatus = String(transferData.status || "").toUpperCase();
+      const statusCode = String(transferData.status_code || "").toUpperCase();
+      const isConfirmedCompletion =
+        statusCode !== "SENT_TO_BENEFICIARY" &&
+        transferStatus === "SUCCESS" &&
+        statusCode === "COMPLETED";
+
+      if (!isConfirmedCompletion) {
+        if (withdrawal.status === "Completed" || withdrawal.status === "Rejected") {
+          return res.status(200).json({ success: true, message: "Already finalized. Ignored." });
+        }
+
+        await markWithdrawalInTransit({
+          withdrawalId: withdrawal._id,
+          utr,
+          cashfreeRefId: cashfreeRefId || withdrawal.cashfreeReferenceId,
+        });
+        console.log(
+          `⏳ Payout in transit (${type} / ${statusCode || transferStatus || "PENDING"}): ${transferId}`
+        );
+        return res.status(200).json({
+          success: true,
+          message: "Payout in transit; awaiting final completion confirmation",
+        });
+      }
+
+      const result = await finalizeWithdrawalSuccess({
+        withdrawalId: withdrawal._id,
+        utr,
+        cashfreeRefId: cashfreeRefId || withdrawal.cashfreeReferenceId,
       });
 
-      // Update Frontend log state from "pending" to "success"
-      await WalletTransaction.findOneAndUpdate(
-        { transactionId: withdrawal.withdrawId },
-        { status: "success" }
-      );
-
-      console.log(`✅ Payout confirmed: ${transferId} | UTR: ${cashfreeRefId}`);
+      if (result.changed) {
+        console.log(`✅ Payout confirmed (${type}): ${transferId} | UTR: ${utr || cashfreeRefId}`);
+      } else {
+        return res.status(200).json({ success: true, message: "Already finalized. Ignored." });
+      }
     }
 
     // ── TRANSFER_FAILED / TRANSFER_REJECTED / TRANSFER_REVERSED ───
-    else if ([
-      "TRANSFER_FAILED",
-      "TRANSFER_REJECTED",
-      "TRANSFER_REVERSED"
-    ].includes(type)) {
+    else if (
+      type === "TRANSFER_FAILED" ||
+      type === "TRANSFER_REJECTED" ||
+      type === "TRANSFER_REVERSED"
+    ) {
+      const isReversalEvent = type === "TRANSFER_REVERSED";
+      if (
+        withdrawal.status === "Rejected" ||
+        (withdrawal.status === "Completed" && (!isReversalEvent || withdrawal.payoutMethod === "manual"))
+      ) {
+        return res.status(200).json({ success: true, message: "Already finalized. Ignored." });
+      }
 
-      const session = await mongoose.startSession();
-      session.startTransaction();
+      const reasonParts = [transferData.status_code, transferData.status_description, transferData.reason].filter(Boolean);
+      const failureReason =
+        reasonParts.length > 0
+          ? reasonParts.join(": ")
+          : `Webhook: ${type} received from gateway/bank.`;
 
       try {
-        // 1. Refund full requested amount to wallet
-        await Wallet.findOneAndUpdate(
-          { userId: withdrawal.userId },
-          { $inc: { balance: withdrawal.amount } },
-          { session }
-        );
-
-        // 2. Audit trail — REV-REFUND record
-        await WalletTransaction.create([{
-          userId: withdrawal.userId,
-          transactionId: `${withdrawal.withdrawId}-REV-REFUND`,
-          type: "refund",
-          totalAmount: withdrawal.amount,
-          depositAmount: withdrawal.amount,
-          gatewayFee: 0,
-          gst: 0,
-          status: "success",
-          description: `Auto-refund: ${type} for ${withdrawal.withdrawId}`
-        }], { session });
-
-        // 3. Mark original withdrawal transaction failed
-        await WalletTransaction.findOneAndUpdate(
-          { transactionId: withdrawal.withdrawId },
-          { status: "failed" },
-          { session }
-        );
-
-        // 4. Mark withdrawal rejected
-        await WithdrawalRequest.findByIdAndUpdate(
-          withdrawal._id,
-          {
-            status: "Rejected",
-            rejectionReason: `Webhook: ${type} received from bank.`
-          },
-          { session }
-        );
-
-
-
-        await session.commitTransaction();
-        console.error(`🚨 Payout reversed: ${transferId}. Wallet auto-refunded.`);
-
+        const result = isReversalEvent
+          ? await finalizeWithdrawalReversal({
+            withdrawalId: withdrawal._id,
+            reason: failureReason,
+          })
+          : await finalizeWithdrawalFailure({
+            withdrawalId: withdrawal._id,
+            reason: failureReason,
+          });
+        if (!result.changed) {
+          return res.status(200).json({ success: true, message: "Already finalized. Ignored." });
+        }
+        console.error(`🚨 Payout reversed (${type}): ${transferId}. Wallet auto-refunded.`);
+        return res.status(200).json({ success: true, message: "Payout reversal processed and wallet refunded" });
       } catch (refundError) {
-        await session.abortTransaction();
-        console.error(
-          `CRITICAL: Reversal refund failed for ${transferId}!`,
-          refundError
-        );
-
-        // Best-effort: persist an ops-facing record so the admin can identify
-        // this withdrawal needs manual reconciliation. Runs outside the aborted
-        // session so it succeeds even if the session itself had issues.
+        console.error(`CRITICAL: Reversal refund failed for ${transferId}!`, refundError);
         try {
           await WalletTransaction.create([{
             userId: withdrawal.userId,
@@ -1700,20 +1712,10 @@ const handleCashfreeWebhook = asyncHandler(async (req, res) => {
             description: `CRITICAL: Auto-refund FAILED for ${type} on ${withdrawal.withdrawId}. Manual intervention required.`
           }]);
         } catch (opsRecordError) {
-          // If even this fails, we still need to log — the 5xx below will trigger a Cashfree retry
           console.error("CRITICAL: Could not persist ops refund failure record:", opsRecordError);
         }
-
-        // Return 5xx so Cashfree knows this webhook was NOT successfully processed
-        // and will retry delivery — giving us another chance to complete the refund.
         return res.status(500).json({ success: false, message: "Refund processing failed. Retry required." });
-
-      } finally {
-        session.endSession(); // always runs
       }
-
-      // Only reached when the refund transaction committed successfully
-      return res.status(200).json({ success: true, message: "Payout reversal processed and wallet refunded" });
     }
 
     return res.status(200).json({ success: true, message: "Payout webhook processed" });
@@ -1731,50 +1733,54 @@ const handleCashfreeWebhook = asyncHandler(async (req, res) => {
     const paymentAmount = data.payment.payment_amount;
     const paymentStatus = data.payment.payment_status;
 
-    // Only process SUCCESS payments
-    if (
-      paymentStatus !== "SUCCESS" ||
-      (type !== "PAYMENT_SUCCESS" && type !== "ORDER_PAID")
-    ) {
+    const isDepositSuccessEvent =
+      type === "PAYMENT_SUCCESS_WEBHOOK" ||
+      type === "PAYMENT_SUCCESS" ||
+      type === "ORDER_PAID";
+
+    // Record retryable non-success attempts without marking the deposit terminal
+    // so the user can retry within the order window and sweepPendingDeposits still covers it.
+    if (paymentStatus !== "SUCCESS" || !isDepositSuccessEvent) {
       await WalletTransaction.findOneAndUpdate(
-        { transactionId: orderId, status: "pending" },
-        { status: "failed", paymentDetails: req.body }
+        { transactionId: orderId, type: "deposit", status: "pending" },
+        {
+          $set: {
+            description:
+              type === "PAYMENT_USER_DROPPED_WEBHOOK"
+                ? "Last checkout attempt dropped by user (awaiting retry or expiry)"
+                : "Last payment attempt failed at gateway (awaiting retry or expiry)",
+            paymentDetails: req.body,
+          },
+        }
       );
       return res.status(200).json({ success: true, message: "Non-success payment logged" });
     }
 
-    // Idempotency — only process if still "pending"
-    const txn = await WalletTransaction.findOneAndUpdate(
-      { transactionId: orderId, status: "pending" },
-      { status: "success", paymentDetails: req.body },
-      { new: true }
-    );
+    const creditResult = await creditDepositTransactionAtomically({
+      orderId,
+      paidPayment: data.payment,
+      allowExpiredRecovery: true,
+      allowFailedRetry: true,
+    });
 
-    if (!txn) {
+    if (creditResult?.notFound || creditResult?.alreadyCredited) {
       return res.status(200).json({ success: true, message: "Already processed. Ignored." });
     }
 
-    // Amount verification
-    const paymentAmountInPaise = Math.round(paymentAmount * 100);
-    if (paymentAmountInPaise !== txn.totalAmount) {
-      txn.status = "failed";
-      txn.paymentDetails = {
-        ...req.body,
-        error: `Mismatch: got ₹${paymentAmount}, expected ₹${txn.totalAmount / 100}`
-      };
-      await txn.save();
+    if (creditResult?.mismatch) {
       console.error(`CRITICAL: Amount mismatch for order ${orderId}`);
-      // TODO: Alert ops team
       // Return 200 — prevents Cashfree retry storm
       return res.status(200).json({ success: true, message: "Mismatch logged internally" });
     }
 
-    // Credit wallet atomically
-    await Wallet.findOneAndUpdate(
-      { userId: txn.userId },
-      { $inc: { balance: txn.depositAmount } },
-      { new: true, upsert: true }
-    );
+    if (!creditResult?.changed || creditResult?.status !== "success") {
+      return res.status(200).json({
+        success: true,
+        message:
+          creditResult?.message ||
+          `Deposit not credited (status: ${creditResult?.status || "unknown"})`,
+      });
+    }
 
     return res.status(200).json({ success: true, message: "Wallet credited successfully" });
   }
@@ -1793,7 +1799,7 @@ const verifyPaymentAndCredit = asyncHandler(async (req, res) => {
   if (!orderId) throw new ApiError(400, "orderId is required");
 
   // 1. Find the transaction (any status except already-credited)
-  const txn = await WalletTransaction.findOne({ transactionId: orderId, userId });
+  const txn = await WalletTransaction.findOne({ transactionId: orderId, userId, type: "deposit" });
   if (!txn) {
     console.error(`[verify-payment] Transaction not found: orderId=${orderId}, userId=${userId}`);
     throw new ApiError(404, "Transaction not found. Please contact support.");
@@ -1807,72 +1813,150 @@ const verifyPaymentAndCredit = asyncHandler(async (req, res) => {
     );
   }
 
-  // If previously failed, reset to pending so we can re-check with Cashfree
-  if (txn.status === "failed") {
-    txn.status = "pending";
-    await txn.save();
-    console.log(`[verify-payment] Reset failed transaction ${orderId} to pending for re-check`);
+  // 3. Poll Cashfree API to check real payment status before mutating DB status
+  let payments = [];
+  let orderMissingOnGateway = false;
+  try {
+    payments = await fetchCashfreeOrderPayments(orderId);
+  } catch (err) {
+    if (err?.response?.status === 404) {
+      orderMissingOnGateway = true;
+    } else {
+      throw err;
+    }
   }
 
-  // 3. Poll Cashfree API to check real payment status
-  const baseUrl = process.env.CASHFREE_ENV === "production"
-    ? "https://api.cashfree.com/pg"
-    : "https://sandbox.cashfree.com/pg";
-
-  const cfRes = await cashfreeClient.get(`${baseUrl}/orders/${orderId}/payments`);
-
-  const payments = cfRes.data;
-  const successfulPayment = Array.isArray(payments)
-    ? payments.find((p) => p.payment_status === "SUCCESS")
-    : null;
+  const successfulPayment = payments.find(
+    (p) => String(p?.payment_status || "").toUpperCase() === "SUCCESS"
+  );
 
   if (!successfulPayment) {
-    // Payment not yet successful
-    txn.status = "failed";
-    await txn.save();
+    const reloadNonPendingResponse = async () => {
+      const latestTxn = await WalletTransaction.findOne({ _id: txn._id, userId, type: "deposit" });
+      if (latestTxn?.status === "success") {
+        const wallet = await Wallet.findOne({ userId });
+        return res.status(200).json(
+          new ApiResponse(200, true, "Already credited", { balance: wallet?.balance || 0 })
+        );
+      }
+      if (latestTxn?.status === "expired") {
+        return res.status(200).json(
+          new ApiResponse(200, false, "Payment session expired after 15 minutes. Please start a new deposit.", { balance: 0 })
+        );
+      }
+      return res.status(200).json(
+        new ApiResponse(200, false, "Payment not successful", { balance: 0 })
+      );
+    };
+
+    const isWindowElapsed =
+      txn.status === "expired" ||
+      orderMissingOnGateway ||
+      (txn.expiresAt && Date.now() > new Date(txn.expiresAt).getTime() + 60 * 1000);
+
+    if (isWindowElapsed) {
+      const inFlightPayment = !orderMissingOnGateway ? findInFlightPayment(payments) : null;
+      if (inFlightPayment) {
+        if (txn.status === "pending") {
+          const inFlightTxn = await WalletTransaction.findOneAndUpdate(
+            { _id: txn._id, status: "pending" },
+            {
+              $set: {
+                description: "Checkout expired; awaiting final bank settlement for in-flight payment",
+                paymentDetails: inFlightPayment,
+              },
+            },
+            { new: true }
+          );
+          if (!inFlightTxn) {
+            return reloadNonPendingResponse();
+          }
+        }
+        return res.status(200).json(
+          new ApiResponse(
+            200,
+            false,
+            "Payment is still being processed by your bank. Wallet balance will update once settled.",
+            { balance: 0, inFlight: true }
+          )
+        );
+      }
+
+      if (txn.status === "pending") {
+        const expiredTxn = await WalletTransaction.findOneAndUpdate(
+          { _id: txn._id, status: "pending" },
+          {
+            $set: {
+              status: "expired",
+              description: "Deposit session expired (15-min payment window elapsed)",
+            },
+          },
+          { new: true }
+        );
+        if (!expiredTxn) {
+          return reloadNonPendingResponse();
+        }
+      }
+      return res.status(200).json(
+        new ApiResponse(200, false, "Payment session expired after 15 minutes. Please start a new deposit.", { balance: 0 })
+      );
+    }
+
+    // Keep status as 'pending' while checkout window is still active so retries & sweepPendingDeposits work
+    if (txn.status === "pending" && payments.length > 0) {
+      const updatedPendingTxn = await WalletTransaction.findOneAndUpdate(
+        { _id: txn._id, status: "pending" },
+        {
+          $set: {
+            description: "Last payment attempt not successful (awaiting retry or expiry)",
+            paymentDetails: payments[0],
+          },
+        },
+        { new: true }
+      );
+      if (!updatedPendingTxn) {
+        return reloadNonPendingResponse();
+      }
+    }
     return res.status(200).json(
       new ApiResponse(200, false, "Payment not successful", { balance: 0 })
     );
   }
 
-  // Security Check: Verify if the amount paid matches the amount requested
-  // Cashfree returns payment_amount in Rupees, our DB stores totalAmount in Paise
-  const paidAmountInPaise = Math.round(successfulPayment.payment_amount * 100);
-  if (paidAmountInPaise !== txn.totalAmount) {
-    console.error(`[verify-payment] Amount mismatch for ${orderId}. Expected: ${txn.totalAmount}, Paid: ${paidAmountInPaise}`);
-    txn.status = "failed";
-    await txn.save();
+  // 4. Verify exact amount & atomically credit wallet once (handles race with webhook/cron)
+  const creditResult = await creditDepositTransactionAtomically({
+    orderId,
+    userId,
+    paidPayment: successfulPayment,
+    allowExpiredRecovery: true,
+    allowFailedRetry: true,
+  });
+
+  if (creditResult?.mismatch) {
+    console.error(
+      `[verify-payment] Amount mismatch for ${orderId}. Expected: ${creditResult.expectedAmount}, Paid: ${creditResult.paidAmount}`
+    );
     return res.status(400).json(
       new ApiResponse(400, false, "Payment amount mismatch detected. Transaction failed.", { balance: 0 })
     );
   }
 
-  // 4. Idempotency: mark success atomically
-  const updated = await WalletTransaction.findOneAndUpdate(
-    { transactionId: orderId, status: "pending" },
-    { status: "success", paymentDetails: successfulPayment },
-    { new: true }
-  );
-
-  if (!updated) {
-    // Already credited by webhook — just return balance
-    const wallet = await Wallet.findOne({ userId });
+  if (creditResult?.alreadyCredited) {
     return res.status(200).json(
-      new ApiResponse(200, true, "Already credited", { balance: wallet?.balance || 0 })
+      new ApiResponse(200, true, "Already credited", { balance: creditResult.balance || 0 })
     );
   }
 
-  // 5. Credit the wallet
-  const wallet = await Wallet.findOneAndUpdate(
-    { userId },
-    { $inc: { balance: updated.depositAmount } },
-    { new: true, upsert: true }
-  );
+  if (!creditResult?.changed || creditResult?.status !== "success") {
+    return res.status(200).json(
+      new ApiResponse(200, false, creditResult?.message || "Payment could not be credited", { balance: 0 })
+    );
+  }
 
-  console.log(`[verify-payment] Credited ₹${updated.depositAmount / 100} to User ${userId} for ${orderId}`);
+  console.log(`[verify-payment] Credited ₹${(creditResult.creditedAmount || 0) / 100} to User ${userId} for ${orderId}`);
 
   return res.status(200).json(
-    new ApiResponse(200, true, "Wallet credited successfully!", { balance: wallet.balance })
+    new ApiResponse(200, true, "Wallet credited successfully!", { balance: creditResult.balance })
   );
 });
 
@@ -1882,7 +1966,14 @@ const verifyPaymentAndCredit = asyncHandler(async (req, res) => {
  */
 const getWalletTransactions = asyncHandler(async (req, res) => {
   const userId = req.session.userId;
-  const transactions = await WalletTransaction.find({ userId }).sort({ createdAt: -1 });
+  await Promise.allSettled([
+    reconcileInFlightPayouts({ userId }, { maxDurationMs: 1200 }),
+    sweepPendingDeposits({ userId, limit: 5, maxDurationMs: 1200 }),
+  ]);
+  const transactions = await WalletTransaction.find({ userId })
+    .select("transactionId type status depositAmount baseAmount gatewayFee gst totalAmount netAmountToBank description createdAt")
+    .sort({ createdAt: -1 })
+    .lean();
 
   return res.status(200).json(
     new ApiResponse(200, true, "Transactions retrieved successfully", transactions)
@@ -1896,10 +1987,48 @@ const getWalletTransactions = asyncHandler(async (req, res) => {
  * Authentication is only enforced at the order placement step.
  */
 const getPublicStocks = asyncHandler(async (_req, res) => {
-  const stocks = await Stock.find({ isActive: true }).sort({ name: 1 });
+  const stocks = await Stock.find({ isActive: true }).select("-priceHistory -__v -createdAt -updatedAt").sort({ name: 1 });
 
   return res.status(200).json(
     new ApiResponse(200, true, "Active stocks fetched successfully!", stocks)
+  );
+});
+
+const toStockSlug = (name = "") =>
+  String(name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)+/g, "");
+
+/**
+ * GET /api/v1/user/stocks/:stockId/chart?range=1M
+ * Public endpoint — returns lightweight Groww/Zerodha chart points from Turso.
+ */
+const getStockChart = asyncHandler(async (req, res) => {
+  const { stockId } = req.params;
+  const rawRange = String(req.query.range || "1M").toUpperCase();
+
+  let stock = null;
+  if (mongoose.Types.ObjectId.isValid(stockId)) {
+    stock = await Stock.findOne({ _id: stockId, isActive: true }).lean();
+  }
+  if (!stock) {
+    const targetSlug = toStockSlug(stockId);
+    const activeStocks = await Stock.find({ isActive: true })
+      .select("_id name")
+      .lean();
+    const matched = activeStocks.find((s) => toStockSlug(s.name) === targetSlug);
+    if (matched) {
+      stock = await Stock.findOne({ _id: matched._id, isActive: true }).lean();
+    }
+  }
+
+  if (!stock) {
+    throw new ApiError(404, "Stock not found");
+  }
+
+  const chartPayload = await getTursoChartSeries({ stock, range: rawRange });
+
+  res.set("Cache-Control", "public, max-age=60");
+  return res.status(200).json(
+    new ApiResponse(200, true, "Stock chart data fetched successfully", chartPayload)
   );
 });
 /**
@@ -1915,17 +2044,24 @@ ACID Transaction & DB Cooldown Constraints active.
 const requestWithdrawal = asyncHandler(async (req, res) => {
   const { amount } = req.body; // Amount requested in paise
 
-  // Enforce limits (amounts in Paise: 100000 = ₹1,000 min, 10000000 = ₹1,00,000 max)
-  if (!amount || amount < 100000 || amount > 10000000) {
-    throw new ApiError(400, "Withdrawal amount must be between ₹1,000 (minimum) and ₹1,00,000 (maximum).");
+  // Enforce integer paise limits (no minimum above ₹0, 10000000 = ₹1,00,000 max)
+  if (!amount || !Number.isInteger(amount) || amount <= 0 || amount > 10000000) {
+    throw new ApiError(400, "Withdrawal amount must be greater than ₹0 and at most ₹1,00,000 (maximum).");
   }
 
   const userId = req.user._id;
 
-  // Verify Bank Details exist for the user
+  // Verify KYC & verified Bank Details exist for the user
   const bank = await Kyc.findOne({ userId });
-  if (!bank || !bank.accountNumber || !bank.ifscCode) {
-    throw new ApiError(400, "Please complete your Bank verification before requesting a withdrawal.");
+  if (
+    !bank ||
+    !bank.panVerified ||
+    !bank.aadhaarVerified ||
+    !bank.bankVerified ||
+    !bank.accountNumber ||
+    !bank.ifscCode
+  ) {
+    throw new ApiError(400, "Please complete your full KYC and Bank verification before requesting a withdrawal.");
   }
 
   // Option A (Inclusive Fee Math)
@@ -1935,90 +2071,80 @@ const requestWithdrawal = asyncHandler(async (req, res) => {
   const totalDeductions = feeAmount + gstAmount;
   const netAmountToBank = requestedAmount - totalDeductions;
 
+  if (netAmountToBank <= 0) {
+    throw new ApiError(400, "Withdrawal amount is too small after processing fees.");
+  }
+
   const totalDeduction = requestedAmount; // We deduct exactly what they requested
 
-  // Start MongoDB ACID Transaction
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
+  // Execute MongoDB ACID Transaction with automatic retry on transient write conflicts
   try {
-    // Step 1: Atomically find wallet and deduct ONLY if sufficient balance exists
-    const wallet = await Wallet.findOneAndUpdate(
-      { userId, balance: { $gte: totalDeduction } },
-      { $inc: { balance: -totalDeduction } },
-      { new: true, session }
-    );
+    const withdrawId = await withRetryableSession(async (session) => {
+      // Step 1: Atomically find wallet and deduct ONLY if sufficient balance exists
+      const wallet = await Wallet.findOneAndUpdate(
+        { userId, balance: { $gte: totalDeduction } },
+        { $inc: { balance: -totalDeduction } },
+        { new: true, session }
+      );
 
-    if (!wallet) {
-      throw new ApiError(400, "Insufficient wallet balance.");
-    }
+      if (!wallet) {
+        throw new ApiError(400, "Insufficient wallet balance.");
+      }
 
-    // Step 2: Generate Custom Withdrawal ID
-    const counter = await Counter.findByIdAndUpdate(
-      { _id: "withdrawId" },
-      { $inc: { seq: 1 } },
-      { new: true, upsert: true, session }
-    );
-    const customWithdrawId = `OTXW${1000 + counter.seq}`;
+      // Step 2: Generate Lock-Free Unique Withdrawal ID
+      const customWithdrawId = generateWithdrawId();
 
-    // Step 3: Create Withdrawal Request
-    // Note: The unique partial index on { userId: 1, status: 1 } will automatically
-    // throw an E11000 duplicate key error here if the user already has a "Pending" request,
-    // thereby aborting the transaction and rolling back the wallet deduction.
-    const withdrawal = new WithdrawalRequest({
-      withdrawId: customWithdrawId,
-      userId,
-      amount: totalDeduction,
-      feeAmount,
-      gstAmount,
-      netAmountToBank,
-      bankDetails: {
-        accountNumber: bank.accountNumber,
-        ifscCode: bank.ifscCode,
-        accountHolder: bank.accountHolderName,
-        bankName: bank.bankName,
-      },
-      status: "Pending",
-    });
-
-    await withdrawal.save({ session });
-
-    // Step 4: Log Wallet Transaction
-    await WalletTransaction.create(
-      [
-        {
-          userId,
-          transactionId: customWithdrawId,
-          type: "withdrawal",
-          totalAmount: totalDeduction,
-          depositAmount: 0,
-          gatewayFee: feeAmount,
-          gst: gstAmount,
-          netAmountToBank: netAmountToBank, // Explicit tracking
-          description: `Withdrawal: ₹${requestedAmount / 100} requested. Fee: ₹${totalDeductions / 100}. Bank receives: ₹${netAmountToBank / 100}`,
-          status: "pending",
+      // Step 3: Create Withdrawal Request
+      // Note: The unique partial index on { userId: 1, status: 1 } will automatically
+      // throw an E11000 duplicate key error here if the user already has a "Pending" request,
+      // thereby aborting the transaction and rolling back the wallet deduction.
+      const withdrawal = new WithdrawalRequest({
+        withdrawId: customWithdrawId,
+        userId,
+        amount: totalDeduction,
+        feeAmount,
+        gstAmount,
+        netAmountToBank,
+        bankDetails: {
+          accountNumber: bank.accountNumber,
+          ifscCode: bank.ifscCode,
+          accountHolder: bank.accountHolderName,
+          bankName: bank.bankName,
         },
-      ],
-      { session }
-    );
+        status: "Pending",
+      });
 
-    // Commit Transaction
-    await session.commitTransaction();
-    session.endSession();
+      await withdrawal.save({ session });
+
+      // Step 4: Log Wallet Transaction
+      await WalletTransaction.create(
+        [
+          {
+            userId,
+            transactionId: customWithdrawId,
+            type: "withdrawal",
+            totalAmount: totalDeduction,
+            depositAmount: 0,
+            gatewayFee: feeAmount,
+            gst: gstAmount,
+            netAmountToBank: netAmountToBank, // Explicit tracking
+            description: `Withdrawal: ₹${requestedAmount / 100} requested. Fee: ₹${totalDeductions / 100}. Bank receives: ₹${netAmountToBank / 100}`,
+            status: "pending",
+          },
+        ],
+        { session }
+      );
+
+      return { commit: true, payload: customWithdrawId };
+    });
 
     return res.status(200).json(
       new ApiResponse(200, true, "Withdrawal request submitted successfully", {
-        withdrawId: customWithdrawId,
+        withdrawId,
         netAmountToBank,
       })
     );
   } catch (error) {
-    // Abort Transaction only if it hasn't been committed yet
-    if (session.inTransaction()) {
-      await session.abortTransaction();
-    }
-    session.endSession();
-
     console.error("Withdrawal Error:", JSON.stringify(error, null, 2), error.message);
 
     // If it's already a known ApiError (e.g. 400 Insufficient balance), re-throw directly
@@ -2031,7 +2157,7 @@ const requestWithdrawal = asyncHandler(async (req, res) => {
       throw new ApiError(400, "You already have a pending withdrawal request.");
     }
 
-    // If it's a different 11000 error (e.g., withdrawId clash) or unexpected failure, throw 500
+    // If it's a different 11000 error or unexpected failure, throw 500
     throw new ApiError(500, "Transaction failed: " + error.message);
   }
 });
@@ -2045,9 +2171,12 @@ ACID Transaction & DB Cooldown Constraints active.
 const getUserWithdrawals = asyncHandler(async (req, res) => {
   const userId = req.user._id;
 
+  // Auto-reconcile any in-flight automated payouts before reading state (bounded budget)
+  await reconcileInFlightPayouts({ userId }, { maxDurationMs: 1200 });
+
   // Strict projection to ensure 100% network tab security
   const rawWithdrawals = await WithdrawalRequest.find({ userId })
-    .select("-__v -userId -updatedAt -processedBy")
+    .select("-__v -userId -updatedAt -processedBy -automatedPayoutAttempted -automatedAttemptAt -submissionToken -submissionLeaseExpiresAt -lastPolledAt")
     .sort({ createdAt: -1 })
     .lean();
 
@@ -2077,11 +2206,11 @@ const getUserWithdrawals = asyncHandler(async (req, res) => {
       ...w,
       bankDetails: w.bankDetails
         ? {
-            bankName: w.bankDetails.bankName || null,
-            accountHolder: w.bankDetails.accountHolder || null,
-            accountNumber: maskedAccount,
-            ifscCode: plainIfsc,
-          }
+          bankName: w.bankDetails.bankName || null,
+          accountHolder: w.bankDetails.accountHolder || null,
+          accountNumber: maskedAccount,
+          ifscCode: plainIfsc,
+        }
         : null,
     };
   });
@@ -2105,8 +2234,7 @@ const getWithdrawalDetails = asyncHandler(async (req, res) => {
     withdrawId: id,
     userId
   })
-  .populate("processedBy", "name")
-  .lean();
+    .lean();
 
   if (!withdrawal) {
     throw new ApiError(404, "Withdrawal request not found");
@@ -2156,8 +2284,7 @@ const getWithdrawalDetails = asyncHandler(async (req, res) => {
         }
       })(),
     },
-    // Processing info
-    processedBy: withdrawal.processedBy?.name || null,
+    // Processing info (exclude internal staff identity)
     processedAt: withdrawal.processedAt || null,
     utrNumber: withdrawal.utrNumber || null,
     cashfreeReferenceId: withdrawal.cashfreeReferenceId || null,
@@ -2234,9 +2361,18 @@ const exportUserData = asyncHandler(async (req, res) => {
 
   const user = await User.findById(userId).select("name email phone");
   const wallet = await Wallet.findOne({ userId });
-  const transactions = await WalletTransaction.find({ userId }).sort({ createdAt: -1 });
-  const orders = await Order.find({ userId }).sort({ createdAt: -1 });
-  const withdrawals = await WithdrawalRequest.find({ userId }).sort({ createdAt: -1 });
+  const transactions = await WalletTransaction.find({ userId })
+    .select("transactionId type status depositAmount baseAmount gatewayFee gst totalAmount netAmountToBank description createdAt")
+    .sort({ createdAt: -1 })
+    .lean();
+  const orders = await Order.find({ userId })
+    .select("orderId stockId quantity pricePerShare status createdAt")
+    .sort({ createdAt: -1 })
+    .lean();
+  const withdrawals = await WithdrawalRequest.find({ userId })
+    .select("withdrawId amount feeAmount gstAmount netAmountToBank status utrNumber createdAt")
+    .sort({ createdAt: -1 })
+    .lean();
 
   const exportData = {
     userInfo: user,
@@ -2414,6 +2550,7 @@ export {
   verifyPaymentAndCredit,
   getWalletTransactions,
   getPublicStocks,
+  getStockChart,
   requestWithdrawal,
   getUserWithdrawals,
   getOrderDetails,

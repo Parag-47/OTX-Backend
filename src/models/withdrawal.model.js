@@ -65,6 +65,28 @@ const withdrawalSchema = new Schema(
     cashfreeReferenceId: {
       type: String,
     },
+    payoutMethod: {
+      type: String,
+      enum: ["automated", "manual"],
+    },
+    automatedPayoutAttempted: {
+      type: Boolean,
+      default: false,
+    },
+    automatedAttemptAt: {
+      type: Date,
+    },
+    submissionToken: {
+      type: String,
+      default: null,
+    },
+    submissionLeaseExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    lastPolledAt: {
+      type: Date,
+    },
     adminNote: {
       type: String,
     },

@@ -1,30 +1,41 @@
-import SHARED_STYLES, { OTX_LOGO_URL } from "./sharedStyle.js";
+import { escapeHtml, renderEmailLayout } from "./sharedStyle.js";
 
 export default function PASSWORD_RESET_TEMPLATE(link) {
-  return `<!DOCTYPE html>
-  <html lang="en">
-  <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>Password Reset</title>
-      ${SHARED_STYLES}
-  </head>
-  <body>
-      <div class="email-container">
-          <div class="header">
-              <img src="${OTX_LOGO_URL}" alt="OneTimex Logo" style="max-height: 50px; width: auto; object-fit: contain;">
-          </div>
-          <div class="content">
-              <h1>Reset Your Password</h1>
-              <p>We received a request to reset the password for your OneTimex account. Click the button below to choose a new password:</p>
-              <a href="${link}" class="button">Reset Password</a>
-              <p>This link will expire in <strong>15 minutes</strong>. If you didn't request a password reset, you can safely ignore this email — your password will not be changed.</p>
-          </div>
-          <p class="footer">
-              Need help? Contact us at <a href="mailto:connect@onetimex.in" style="color: #007bff;">connect@onetimex.in</a><br>
-              © 2026 OneTimex. All rights reserved.
+  const safeLink = escapeHtml(link);
+
+  const bodyHtml = `
+    <p style="margin:0 0 22px 0;font-size:15px;color:#475569;line-height:1.6;">
+      We received a request to reset the password for your <strong>OneTimeX</strong> account. Click the button below to set a new password:
+    </p>
+
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 22px 0;">
+      <tr>
+        <td align="center">
+          <a href="${safeLink}" style="display:inline-block;background-color:#2563eb;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:13px 30px;border-radius:10px;">
+            Reset Password
+          </a>
+        </td>
+      </tr>
+    </table>
+
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#fef2f2;border-left:3px solid #dc2626;border-radius:0 8px 8px 0;">
+      <tr>
+        <td style="padding:12px 16px;">
+          <p style="margin:0;font-size:13px;color:#7f1d1d;line-height:1.55;">
+            This link expires in <strong>15 minutes</strong>. If you did not request a password reset, ignore this email — your account remains secure.
           </p>
-      </div>
-  </body>
-  </html>`;
+        </td>
+      </tr>
+    </table>
+  `;
+
+  return renderEmailLayout({
+    title: "Reset Your Password - OneTimeX",
+    preheader: "Reset your OneTimeX account password (expires in 15 minutes).",
+    badgeText: "Password Reset",
+    badgeBg: "#fef2f2",
+    badgeColor: "#b91c1c",
+    heading: "Reset Your Password",
+    bodyHtml,
+  });
 }

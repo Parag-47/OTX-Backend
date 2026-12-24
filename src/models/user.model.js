@@ -1,7 +1,12 @@
 import { model, Schema } from "mongoose";
+import { generateCustomerId } from "../utils/idGenerator.utils.js";
 
 const userSchema = new Schema(
   {
+    customerId: {
+      type: String,
+      trim: true,
+    },
     email: {
       type: String,
       default: null,
@@ -57,7 +62,7 @@ const userSchema = new Schema(
     },
     role: {
       type: String,
-      enum: ["user", "admin"],
+      enum: ["user", "executive_admin", "admin"],
       default: "user",
     },
     verified_email: {
@@ -106,5 +111,19 @@ userSchema.index(
     partialFilterExpression: { phone: { $type: "string" } },
   }
 );
+
+userSchema.index(
+  { customerId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { customerId: { $type: "string" } },
+  }
+);
+
+userSchema.pre("save", function () {
+  if (this.isNew && !this.customerId) {
+    this.customerId = generateCustomerId();
+  }
+});
 
 export const User = model("User", userSchema);

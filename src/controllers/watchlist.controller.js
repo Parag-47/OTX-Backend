@@ -3,6 +3,7 @@ import ApiError from "../utils/ApiError.js";
 import ApiResponse from "../utils/ApiResponse.js";
 import { Watchlist } from "../models/watchlist.model.js";
 import { Stock } from "../models/stock.model.js";
+import { calculateMinimumSharesFromPaise } from "../utils/investment.utils.js";
 import mongoose from "mongoose";
 
 /**
@@ -108,7 +109,7 @@ export const getWatchlist = asyncHandler(async (req, res) => {
     .sort({ createdAt: -1 })
     .populate({
       path: "stockId",
-      select: "name logo currentPrice sector isActive tag",
+      select: "name logo currentPrice availableQuantity sector isActive tag",
       match: { isActive: true },
     })
     .lean();
@@ -124,6 +125,8 @@ export const getWatchlist = asyncHandler(async (req, res) => {
         name: item.stockId.name,
         logo: item.stockId.logo || "",
         currentPrice: item.stockId.currentPrice,
+        availableQuantity: item.stockId.availableQuantity,
+        minimumInvestmentShares: calculateMinimumSharesFromPaise(item.stockId.currentPrice),
         sector: item.stockId.sector,
         tag: item.stockId.tag || "LIVE",
       },

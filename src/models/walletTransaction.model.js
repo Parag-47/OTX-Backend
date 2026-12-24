@@ -66,8 +66,15 @@ const walletTransactionSchema = new Schema(
     },
     status: {
       type: String,
-      enum: ["pending", "success", "failed"],
+      enum: ["pending", "success", "failed", "expired"],
       default: "pending",
+    },
+    expiresAt: {
+      type: Date,
+      index: true,
+    },
+    reconcileRetryAfter: {
+      type: Date,
     },
     paymentDetails: {
       type: Object, // Raw webhook payload mapping for audit logs

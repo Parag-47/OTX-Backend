@@ -78,6 +78,7 @@ import {
   verifyPaymentAndCredit,
   getWalletTransactions,
   getPublicStocks,
+  getStockChart,
   requestWithdrawal,
   getUserWithdrawals,
   getWithdrawalDetails,
@@ -94,14 +95,15 @@ const userRouter = Router();
 // ==================== PUBLIC ROUTES ====================
 
 userRouter.get("/stocks", getPublicStocks); // Allows users to browse without login
+userRouter.get("/stocks/:stockId/chart", getStockChart); // On-demand Turso chart series
 
 // ==================== AUTH ROUTES ====================
 userRouter.get("/auth/google", googleAuth);
 userRouter.get("/auth/google/callback", googleAuthCallback);
 
 // ==================== PUBLIC ROUTES ====================
-userRouter.post("/send-otp", otpLimiter, validateBody(validateSendOtp), sendOtp);
-userRouter.post("/signup", authLimiter, validateBody(validateSignup), signup);
+userRouter.post("/send-otp", validateBody(validateSendOtp), otpLimiter, sendOtp);
+userRouter.post("/signup", validateBody(validateSignup), authLimiter, signup);
 
 userRouter.get(
   "/verifyEmail",
@@ -109,20 +111,20 @@ userRouter.get(
   verifyEmail
 );
 
-userRouter.post("/login", authLimiter, validateBody(validateLogin), login);
-userRouter.post("/login-otp", authLimiter, validateBody(validateLoginOtp), loginOtp);
+userRouter.post("/login", validateBody(validateLogin), authLimiter, login);
+userRouter.post("/login-otp", validateBody(validateLoginOtp), authLimiter, loginOtp);
 
 userRouter.post(
   "/forgetPin",
-  authLimiter,
   validateBody(validateForgetPin),
+  authLimiter,
   forgetPin
 );
 
 userRouter.post(
   "/resetPassword",
-  authLimiter,
   validateBody(validateResetPassword),
+  authLimiter,
   resetPassword
 );
 
@@ -138,8 +140,8 @@ userRouter.get("/logout", checkAuthentication, logout);
 userRouter.post(
   "/send-verification-otp",
   checkAuthentication,
-  otpLimiter,
   validateBody(validateSendVerificationOtp),
+  otpLimiter,
   sendVerificationOtp
 );
 
@@ -154,8 +156,8 @@ userRouter.post(
 userRouter.post(
   "/send-email-otp",
   checkAuthentication,
-  otpLimiter,
   validateBody(validateSendEmailOtp),
+  otpLimiter,
   sendEmailOtp
 );
 

@@ -1,4 +1,5 @@
 import { model, Schema } from "mongoose";
+import { getFeePercentage, calculateOrderPricing } from "../utils/investment.utils.js";
 const orderSchema = new Schema(
   {
     userId: {
@@ -37,19 +38,6 @@ const orderSchema = new Schema(
   }
 );
 
-// Helper function to get fee percentage based on base amount in Rupees
-function getFeePercentage(baseAmountInRupees) {
-  if (baseAmountInRupees <= 200000) return 2.0;
-  if (baseAmountInRupees <= 300000) return 1.9;
-  if (baseAmountInRupees <= 400000) return 1.8;
-  if (baseAmountInRupees <= 500000) return 1.7;
-
-  const excess = baseAmountInRupees - 500000;
-  const slabIndex = Math.ceil(excess / 100000);
-  const rate = 1.70 - slabIndex * 0.01;
-  return Math.max(rate, 1.65);
-}
-
 // 1. baseAmount (in Paise)
 orderSchema.virtual("baseAmount").get(function () {
   return this.quantity * this.pricePerShare;
@@ -57,26 +45,22 @@ orderSchema.virtual("baseAmount").get(function () {
 
 // 2. feePercentage (%)
 orderSchema.virtual("feePercentage").get(function () {
-  const baseAmountInRupees = (this.quantity * this.pricePerShare) / 100;
-  return getFeePercentage(baseAmountInRupees);
+  return getFeePercentage(this.quantity * this.pricePerShare);
 });
 
 // 3. transactionFee (in Paise)
 orderSchema.virtual("transactionFee").get(function () {
-  const baseAmount = this.quantity * this.pricePerShare;
-  const feePercent = this.feePercentage;
-  return Math.round(baseAmount * (feePercent / 100));
+  return calculateOrderPricing(this.quantity, this.pricePerShare).transactionFee;
 });
 
 // 4. gst (in Paise, 18% of transactionFee)
 orderSchema.virtual("gst").get(function () {
-  const txFee = this.transactionFee;
-  return Math.round(txFee * 0.18);
+  return calculateOrderPricing(this.quantity, this.pricePerShare).gst;
 });
 
 // 5. totalPayable (in Paise)
 orderSchema.virtual("totalPayable").get(function () {
-  return this.baseAmount + this.transactionFee + this.gst;
+  return calculateOrderPricing(this.quantity, this.pricePerShare).totalPayable;
 });
 
 // 6. refundAmount (in Paise)
