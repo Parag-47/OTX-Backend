@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import mongoose from "mongoose";
 import { User } from "../models/user.model.js";
 import { Inquiry } from "../models/inquiry.model.js";
@@ -6,6 +7,8 @@ import { Order } from "../models/order.model.js";
 import { Wallet } from "../models/wallet.model.js";
 import { WalletTransaction } from "../models/walletTransaction.model.js";
 import { WithdrawalRequest } from "../models/withdrawal.model.js";
+import { AdminRoleGuard } from "../models/adminRoleGuard.model.js";
+import { withRetryableSession } from "../utils/mongoTransaction.utils.js";
 import asyncHandler from "../utils/asyncHandler.js";
 import ApiError from "../utils/ApiError.js";
 import ApiResponse from "../utils/ApiResponse.js";
@@ -13,6 +16,21 @@ import { AdminLog } from "../models/adminLog.model.js";
 import { logAdminAction } from "../utils/adminLogger.js";
 import { decrypt } from "../utils/encryption.js";
 import { triggerAutomatedPayout } from "../services/payout.service.js";
+import { valkey } from "../db/valkey.js";
+import {
+  reconcileWithdrawalWithCashfree,
+  reconcileInFlightPayouts,
+  finalizeWithdrawalFailure,
+} from "../services/withdrawalReconciliation.service.js";
+import {
+  isTursoConfigured,
+  recordTursoPricePoint,
+  syncTursoPriceOnStockUpdate,
+  upsertTursoBulkHistory,
+  listTursoHistoryForAdmin,
+  deleteTursoHistoryPoint,
+  toUtcDayStartMs,
+} from "../services/tursoChart.service.js";
 
 const getDashboardStats = asyncHandler(async (_req, res) => {
   const [
@@ -33,7 +51,7 @@ const getDashboardStats = asyncHandler(async (_req, res) => {
   ] = await Promise.all([
     User.countDocuments(),
     User.countDocuments({ isActive: true }),
-    User.countDocuments({ role: "admin" }),
+    User.countDocuments({ role: { $in: ["admin", "executive_admin"] } }),
     User.countDocuments({
       $or: [{ verified_email: true }, { verified_phone: true }],
     }),
@@ -210,6 +228,13 @@ const toggleBanUser = asyncHandler(async (req, res) => {
 
   await user.save();
 
+  await logAdminAction(
+    req,
+    req.user._id,
+    user.isBanned ? "BAN_USER" : "UNBAN_USER",
+    `${user.isBanned ? "Banned" : "Unbanned"} user ${user.name || user.phone || user._id}`
+  );
+
   res
     .status(200)
     .json(
@@ -231,7 +256,7 @@ const addStock = asyncHandler(async (req, res) => {
   const {
     name, logo, sector, currentPrice, availableQuantity, aboutCompany,
     foundedYear, headquarters, founder, employees, websiteUrl,
-    estimatedValuation, minimumInvestmentShares, ipoStatusText, ipoTimeline,
+    estimatedValuation, ipoStatusText, ipoTimeline,
     businessSegments, tag
   } = req.body;
 
@@ -262,14 +287,28 @@ const addStock = asyncHandler(async (req, res) => {
       employees,
       websiteUrl,
       estimatedValuation,
-      minimumInvestmentShares,
       ipoStatusText,
       ipoTimeline,
       businessSegments,
       tag
     });
 
-    // 3. Return Response
+    if (isTursoConfigured() && newStock.currentPrice > 0) {
+      try {
+        await recordTursoPricePoint({
+          stockId: newStock._id,
+          pricePaise: newStock.currentPrice,
+          recordedAtMs: (newStock.createdAt ? new Date(newStock.createdAt).getTime() : Date.now()),
+          source: "admin_create",
+        });
+      } catch (tursoErr) {
+        console.error("Turso record on addStock failed:", tursoErr.message);
+      }
+    }
+
+    // 3. Response & Audit Log
+    await logAdminAction(req, req.user._id, "ADD_STOCK", `Added new stock ${newStock.name}`);
+
     return res.status(201).json(
       new ApiResponse(201, true, "New stock added successfully!", newStock)
     );
@@ -312,7 +351,7 @@ const getStockByName = asyncHandler(async (req, res) => {
  * Fetch a list of all unlisted stocks.
  */
 const getAllStocks = asyncHandler(async (req, res) => {
-  const stocks = await Stock.find().sort({ name: 1 });
+  const stocks = await Stock.find().select("-priceHistory").sort({ name: 1 });
 
   return res.status(200).json(
     new ApiResponse(200, true, "All stocks fetched successfully!", stocks)
@@ -449,11 +488,12 @@ const updateOrderStatus = asyncHandler(async (req, res) => {
     }
   }
 
+  const actorLabel = req.user?.role === "executive_admin" ? "Executive Admin" : "Super Admin";
   await logAdminAction(
     req, 
     req.session.userId, 
     "UPDATE_ORDER", 
-    `Admin updated order ${order.orderId || order._id} to ${status.toUpperCase()}. (Algorithm Recommendation at time of action: ${algoRecommendation})`
+    `[${actorLabel}] Updated order ${order.orderId || order._id} to ${status.toUpperCase()}. (Algorithm Recommendation at time of action: ${algoRecommendation})`
   );
 
   const populatedOrder = await Order.findById(order._id)
@@ -550,16 +590,20 @@ const updateStock = asyncHandler(async (req, res) => {
   const {
     currentPrice, availableQuantity, name, logo, sector, aboutCompany,
     foundedYear, headquarters, founder, employees, websiteUrl,
-    estimatedValuation, minimumInvestmentShares, ipoStatusText, ipoTimeline,
+    estimatedValuation, ipoStatusText, ipoTimeline,
     businessSegments, tag, isActive
   } = req.body;
 
   const stock = await Stock.findById(stockId);
   if (!stock) throw new ApiError(404, "Stock not found");
 
+  const priorPrice = stock.currentPrice;
+  const priorUpdatedAt = stock.updatedAt;
+  const hasPriceChanged = currentPrice !== undefined && currentPrice !== stock.currentPrice;
+
   // Smart Price Change Logic:
   // If the price is being updated to a NEW price, save the old price as previousPrice
-  if (currentPrice !== undefined && currentPrice !== stock.currentPrice) {
+  if (hasPriceChanged) {
     stock.previousPrice = stock.currentPrice;
     stock.currentPrice = currentPrice;
   }
@@ -577,7 +621,6 @@ const updateStock = asyncHandler(async (req, res) => {
   if (websiteUrl !== undefined) stock.websiteUrl = websiteUrl;
 
   if (estimatedValuation !== undefined) stock.estimatedValuation = estimatedValuation;
-  if (minimumInvestmentShares !== undefined) stock.minimumInvestmentShares = minimumInvestmentShares;
   if (ipoStatusText !== undefined) stock.ipoStatusText = ipoStatusText;
   if (ipoTimeline !== undefined) stock.ipoTimeline = ipoTimeline;
 
@@ -587,6 +630,31 @@ const updateStock = asyncHandler(async (req, res) => {
 
   await stock.save();
 
+  if (isTursoConfigured()) {
+    try {
+      if (hasPriceChanged) {
+        await syncTursoPriceOnStockUpdate({
+          stockId: stock._id,
+          previousPrice: priorPrice,
+          currentPrice: stock.currentPrice,
+          previousUpdatedAt: priorUpdatedAt,
+        });
+      } else if (stock.currentPrice > 0) {
+        const existing = await listTursoHistoryForAdmin(stock._id, 1);
+        if (existing.length === 0) {
+          await recordTursoPricePoint({
+            stockId: stock._id,
+            pricePaise: stock.currentPrice,
+            recordedAtMs: stock.updatedAt ? new Date(stock.updatedAt).getTime() : Date.now(),
+            source: "admin_update",
+          });
+        }
+      }
+    } catch (tursoErr) {
+      console.error("Turso sync on updateStock failed:", tursoErr.message);
+    }
+  }
+
   await logAdminAction(req, req.session.userId, "UPDATE_STOCK", `Updated stock ${stock.name}`);
 
   return res.status(200).json(new ApiResponse(200, true, "Stock updated successfully", stock));
@@ -594,7 +662,7 @@ const updateStock = asyncHandler(async (req, res) => {
 
 const getAdminLogs = asyncHandler(async (req, res) => {
   const logs = await AdminLog.find()
-    .populate("adminId", "name email")
+    .populate("adminId", "name email phone role")
     .sort({ createdAt: -1 })
     .lean();
 
@@ -624,6 +692,9 @@ Ownership verified via userId: req.user._id on all user routes.
 ACID Transaction & DB Cooldown Constraints active.
 */
 const getAllWithdrawals = asyncHandler(async (req, res) => {
+  // Auto-reconcile any stale in-flight automated payouts before displaying Admin UI
+  await reconcileInFlightPayouts();
+
   const withdrawals = await WithdrawalRequest.find()
     .populate("userId", "name email phone -_id")
     .populate("processedBy", "name email -_id")
@@ -777,9 +848,44 @@ OTXW1001 withdrawId is display-only — never used in API URLs.
 Ownership verified via userId: req.user._id on all user routes.
 ACID Transaction & DB Cooldown Constraints active.
 */
+const PAYOUT_SUBMISSION_LEASE_MS = 2 * 60 * 1000;
+
+const buildManualResolutionFilter = (id, now = new Date()) => ({
+  _id: id,
+  status: { $in: ["Processing", "Approved"] },
+  $or: [
+    { submissionToken: null },
+    { submissionToken: { $exists: false } },
+    { submissionLeaseExpiresAt: null },
+    { submissionLeaseExpiresAt: { $lte: now } },
+  ],
+});
+
+const hasActiveSubmissionLease = (doc, now = new Date()) =>
+  Boolean(
+    doc &&
+      ["Processing", "Approved"].includes(doc.status) &&
+      doc.submissionToken &&
+      doc.submissionLeaseExpiresAt &&
+      new Date(doc.submissionLeaseExpiresAt) > now
+  );
+
 const approveWithdrawal = asyncHandler(async (req, res) => {
   const { id } = req.params;
   const { utrNumber, method } = req.body;
+
+  // Validate manual UTR before claiming/locking the withdrawal so invalid input
+  // never leaves the request stuck in Approved status.
+  const cleanedManualUtr = typeof utrNumber === "string" ? utrNumber.trim() : "";
+  if (method === "manual") {
+    if (!cleanedManualUtr) {
+      throw new ApiError(400, "UTR number is required for manual payouts.");
+    }
+    const utrRegex = /^[a-zA-Z0-9]{12,22}$/;
+    if (!utrRegex.test(cleanedManualUtr)) {
+      throw new ApiError(400, "Invalid UTR format. Must be 12-22 alphanumeric characters.");
+    }
+  }
 
   // ── Step 1: Fetch withdrawal WITHOUT approving yet ───────────────
   const pendingWithdrawal = await WithdrawalRequest.findOne({
@@ -843,11 +949,13 @@ const approveWithdrawal = asyncHandler(async (req, res) => {
     ]).session(approvalSession); // bind aggregate to the transaction session
 
     const todayTotal = dailyPayouts[0]?.totalAmount || 0;
-    const parsedLimit = parseInt(process.env.DAILY_PAYOUT_LIMIT || "100000");
+    const parsedLimit = parseInt(
+      process.env.DAILY_PAYOUT_LIMIT_RUPEES || process.env.DAILY_PAYOUT_LIMIT || "100000"
+    );
     if (isNaN(parsedLimit) || parsedLimit <= 0) {
       await approvalSession.abortTransaction();
       approvalSession.endSession();
-      throw new ApiError(500, "Server misconfiguration: DAILY_PAYOUT_LIMIT is not a valid positive number.");
+      throw new ApiError(500, "Server misconfiguration: DAILY_PAYOUT_LIMIT_RUPEES is not a valid positive number.");
     }
     const DAILY_LIMIT_PAISE = parsedLimit * 100;
 
@@ -860,15 +968,23 @@ const approveWithdrawal = asyncHandler(async (req, res) => {
       );
     }
 
-    // Step 4: Atomically lock status — within the same transaction.
-    // The { _id, status: "Pending" } filter is still the per-withdrawal race
-    // guard: it prevents two admins from double-approving the same request.
+    // Step 4: Atomically lock status and acquire submission ownership lease —
+    // within the same transaction.
+    // The { _id, status: "Pending" } filter prevents double-approving the same
+    // request; submissionToken + submissionLeaseExpiresAt block concurrent manual
+    // refunds/completions while this worker is actively submitting.
+    const submissionToken = crypto.randomUUID();
+    const submissionLeaseExpiresAt = new Date(Date.now() + PAYOUT_SUBMISSION_LEASE_MS);
+
     withdrawal = await WithdrawalRequest.findOneAndUpdate(
       { _id: id, status: "Pending" },
       {
         status: "Approved",
+        payoutMethod: method === "manual" ? "manual" : "automated",
         processedBy: req.user._id,
-        processedAt: new Date()
+        processedAt: new Date(),
+        submissionToken,
+        submissionLeaseExpiresAt,
       },
       { new: true, session: approvalSession }
     ).select("-__v");
@@ -896,44 +1012,64 @@ const approveWithdrawal = asyncHandler(async (req, res) => {
 
   approvalSession.endSession(); // clean up on the happy path
 
+  const activeSubmissionToken = withdrawal.submissionToken;
+
   // ── Step 5: Decrypt bank details ─────────────────────────────────
   // Use .toObject() to convert the Mongoose subdocument to a plain JS object before
   // spreading. Without this, schema fields like accountHolder and bankName may not
   // enumerate correctly during spread, causing them to be undefined when passed to
   // triggerAutomatedPayout — which would make Cashfree reject the beneficiary creation.
-  const decryptedBankDetails = {
-    ...withdrawal.bankDetails.toObject(),
-    accountNumber: decrypt(withdrawal.bankDetails.accountNumber),
-    ifscCode: decrypt(withdrawal.bankDetails.ifscCode)
-  };
+  let decryptedBankDetails;
+  try {
+    decryptedBankDetails = {
+      ...withdrawal.bankDetails.toObject(),
+      accountNumber: decrypt(withdrawal.bankDetails.accountNumber),
+      ifscCode: decrypt(withdrawal.bankDetails.ifscCode)
+    };
+  } catch (decryptErr) {
+    await WithdrawalRequest.findOneAndUpdate(
+      { _id: id, status: "Approved", submissionToken: activeSubmissionToken },
+      { $set: { submissionToken: null, submissionLeaseExpiresAt: null } }
+    );
+    throw decryptErr;
+  }
 
   // ── Step 6: Trigger payout ───────────────────────────────────────
 
   if (method === "manual") {
     // ── MANUAL PAYOUT (Skip Cashfree) ──────────────────────────────
-    // Admin says they already transferred the money manually.
-    // We MUST have a valid UTR before marking as Completed.
-
-    if (!utrNumber || typeof utrNumber !== "string" || !utrNumber.trim()) {
-      throw new ApiError(400, "UTR number is required for manual payouts.");
-    }
-
-    // Universal UTR Validation: 12 to 22 alphanumeric characters
-    const utrRegex = /^[a-zA-Z0-9]{12,22}$/;
-    if (!utrRegex.test(utrNumber.trim())) {
-      throw new ApiError(400, "Invalid UTR format. Must be 12-22 alphanumeric characters.");
-    }
-
     // Atomic update: both WithdrawalRequest and WalletTransaction
-    // must succeed together or both roll back.
+    // must succeed together or both roll back, strictly scoped to our lease.
     const manualSession = await mongoose.startSession();
     manualSession.startTransaction();
 
     try {
-      await WithdrawalRequest.findByIdAndUpdate(id, {
-        status: "Completed",
-        utrNumber: utrNumber.trim()
-      }, { session: manualSession });
+      const completedWithdrawal = await WithdrawalRequest.findOneAndUpdate(
+        {
+          _id: id,
+          status: "Approved",
+          submissionToken: activeSubmissionToken,
+          submissionLeaseExpiresAt: { $gt: new Date() },
+        },
+        {
+          $set: {
+            status: "Completed",
+            payoutMethod: "manual",
+            automatedPayoutAttempted: false,
+            utrNumber: cleanedManualUtr,
+            submissionToken: null,
+            submissionLeaseExpiresAt: null,
+          },
+        },
+        { new: true, session: manualSession }
+      );
+
+      if (!completedWithdrawal) {
+        throw new ApiError(
+          409,
+          "Withdrawal approval ownership was lost or resolved before manual completion."
+        );
+      }
 
       await WalletTransaction.findOneAndUpdate(
         { transactionId: withdrawal.withdrawId },
@@ -943,20 +1079,50 @@ const approveWithdrawal = asyncHandler(async (req, res) => {
 
       await manualSession.commitTransaction();
     } catch (manualError) {
-      await manualSession.abortTransaction();
+      if (manualSession.inTransaction()) {
+        await manualSession.abortTransaction();
+      }
       throw manualError;
     } finally {
       manualSession.endSession();
     }
 
-    await logAdminAction(req, req.user._id, "UPDATE", `Approved manual withdrawal ${withdrawal.withdrawId} with UTR ${utrNumber.trim()}`);
+    await logAdminAction(req, req.user._id, "UPDATE", `Approved manual withdrawal ${withdrawal.withdrawId} with UTR ${cleanedManualUtr}`);
 
     return res.status(200).json(
-      new ApiResponse(200, true, "Manual withdrawal approved successfully", { utrNumber: utrNumber.trim() })
+      new ApiResponse(200, true, "Manual withdrawal approved successfully", { utrNumber: cleanedManualUtr })
     );
   }
 
   // ── AUTOMATED PAYOUT ─────────────────────────────────────────────
+  // Atomically verify ownership of the approval lease and record the automated
+  // submission attempt BEFORE calling Cashfree so:
+  // 1) A refunded/completed/reclaimed withdrawal can never be submitted.
+  // 2) Indeterminate timeouts/5xx or omitted cf_transfer_id remain eligible for reconciliation by withdrawId.
+  const attemptRecorded = await WithdrawalRequest.findOneAndUpdate(
+    {
+      _id: id,
+      status: "Approved",
+      submissionToken: activeSubmissionToken,
+      submissionLeaseExpiresAt: { $gt: new Date() },
+    },
+    {
+      $set: {
+        payoutMethod: "automated",
+        automatedPayoutAttempted: true,
+        automatedAttemptAt: new Date(),
+      },
+    },
+    { new: true }
+  );
+
+  if (!attemptRecorded) {
+    throw new ApiError(
+      409,
+      "Withdrawal approval ownership was lost or resolved before payout submission."
+    );
+  }
+
   try {
     // Send netAmountToBank to Cashfree — NOT gross amount
     // netAmountToBank = requestedAmount - fee - GST (Option A inclusive)
@@ -969,11 +1135,22 @@ const approveWithdrawal = asyncHandler(async (req, res) => {
 
     // WalletTransaction remains "pending" until Cashfree Webhook confirms it.
 
-    // Store Cashfree reference ID in dedicated field — NOT utrNumber
-    // utrNumber will be filled by webhook when bank confirms actual UTR
-    await WithdrawalRequest.findByIdAndUpdate(id, {
-      cashfreeReferenceId: payoutResult.cashfreeReferenceId || null
-    });
+    // Store Cashfree reference ID and release the submission lease only if still owned.
+    // utrNumber will be filled by webhook when bank confirms actual UTR.
+    await WithdrawalRequest.findOneAndUpdate(
+      {
+        _id: id,
+        status: { $in: ["Approved", "Processing"] },
+        submissionToken: activeSubmissionToken,
+      },
+      {
+        $set: {
+          cashfreeReferenceId: payoutResult.cashfreeReferenceId || null,
+          submissionToken: null,
+          submissionLeaseExpiresAt: null,
+        },
+      }
+    );
 
     await logAdminAction(
       req,
@@ -995,75 +1172,43 @@ const approveWithdrawal = asyncHandler(async (req, res) => {
     const isDefinitiveFailure = cashfreeError.statuscode >= 400 && cashfreeError.statuscode < 500;
 
     if (isDefinitiveFailure) {
-      // ── Synchronous Definitive Failure (4xx): Refund user wallet immediately ─────────
-      const session = await mongoose.startSession();
-      session.startTransaction();
-
-      let refundSuccessful = false;
+      // ── Synchronous Definitive Failure (4xx): Reuse the shared reconciliation refund helper ──
+      // Both synchronous and reconciled/webhook failures flow through finalizeWithdrawalFailure
+      // with the same conditional claim & deterministic refund transactionId so double-refunds cannot occur.
+      let refundResult = null;
+      let refundFailedErr = null;
       try {
-        // 1. Refund full requested amount to wallet
-        await Wallet.findOneAndUpdate(
-          { userId: withdrawal.userId },
-          { $inc: { balance: withdrawal.amount } }, // full amount back
-          { session }
-        );
-
-        // 2. Create FAIL-REFUND audit record
-        await WalletTransaction.create([{
-          userId: withdrawal.userId,
-          transactionId: `${withdrawal.withdrawId}-FAIL-REFUND`,
-          type: "refund",
-          totalAmount: withdrawal.amount,
-          depositAmount: withdrawal.amount,
-          gatewayFee: 0,
-          gst: 0,
-          status: "success",
-          description: `Auto-refund: payout rejected by gateway for ${withdrawal.withdrawId}`
-        }], { session });
-
-        // 3. Mark original withdrawal WalletTransaction as failed
-        await WalletTransaction.findOneAndUpdate(
-          { transactionId: withdrawal.withdrawId },
-          { status: "failed" },
-          { session }
-        );
-
-        // 4. Mark WithdrawalRequest as Rejected with Cashfree error
-        await WithdrawalRequest.findByIdAndUpdate(
-          id,
-          {
-            status: "Rejected",
-            rejectionReason: cashfreeError.message || "Automated payout synchronously rejected by gateway"
-          },
-          { session }
-        );
-
-        await session.commitTransaction();
-        refundSuccessful = true;
-
+        refundResult = await finalizeWithdrawalFailure({
+          withdrawalId: id,
+          reason: cashfreeError.message || "Automated payout synchronously rejected by gateway",
+          submissionToken: activeSubmissionToken,
+        });
       } catch (refundError) {
-        await session.abortTransaction();
-        // CRITICAL: Both payout AND refund failed
-        // User money is stuck — ops team must manually intervene
+        refundFailedErr = refundError;
+        // CRITICAL: Both payout AND refund failed — ops team must manually intervene.
         console.error(
           `CRITICAL: Auto-refund failed for withdrawal ${withdrawal.withdrawId}!`,
           refundError
         );
-      } finally {
-        session.endSession(); // always runs regardless of outcome
       }
 
-      if (refundSuccessful) {
-        throw new ApiError(
-          500,
-          `Payout definitively rejected: ${cashfreeError.message}. Amount has been automatically refunded to wallet.`
-        );
-      } else {
+      if (refundFailedErr) {
         // Force update OUTSIDE the aborted session so the Admin UI sees the critical failure
-        await WithdrawalRequest.findByIdAndUpdate(id, {
-          status: "Rejected",
-          adminNote: `CRITICAL: Payout rejected (${cashfreeError.message}) BUT auto-refund FAILED. User money is stuck. Please manually refund wallet!`,
-        });
+        await WithdrawalRequest.findOneAndUpdate(
+          {
+            _id: id,
+            status: { $in: ["Approved", "Processing"] },
+            submissionToken: activeSubmissionToken,
+          },
+          {
+            $set: {
+              status: "Rejected",
+              adminNote: `CRITICAL: Payout rejected (${cashfreeError.message}) BUT auto-refund FAILED. User money is stuck. Please manually refund wallet!`,
+              submissionToken: null,
+              submissionLeaseExpiresAt: null,
+            },
+          }
+        );
 
         throw new ApiError(
           500,
@@ -1071,13 +1216,35 @@ const approveWithdrawal = asyncHandler(async (req, res) => {
         );
       }
 
+      if (!refundResult?.changed) {
+        throw new ApiError(
+          409,
+          `Payout definitively rejected (${cashfreeError.message}), and this withdrawal was already resolved by another process. No duplicate refund was issued.`
+        );
+      }
+
+      throw new ApiError(
+        500,
+        `Payout definitively rejected: ${cashfreeError.message}. Amount has been automatically refunded to wallet.`
+      );
     } else {
-      // ── Indeterminate Failure (5xx / Timeout): Mark as Processing ─────────
+      // ── Indeterminate Failure (5xx / Timeout): Mark as Processing & release lease ─────────
       // DO NOT refund the wallet. Cashfree might have processed it in the background.
-      await WithdrawalRequest.findByIdAndUpdate(id, {
-        status: "Processing",
-        adminNote: `Automated payout hit indeterminate failure (${cashfreeError.statuscode || 'Timeout/Network'}). Check Cashfree dashboard manually. Error: ${cashfreeError.message}`
-      });
+      await WithdrawalRequest.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $in: ["Approved", "Processing"] },
+          submissionToken: activeSubmissionToken,
+        },
+        {
+          $set: {
+            status: "Processing",
+            adminNote: `Automated payout hit indeterminate failure (${cashfreeError.statuscode || 'Timeout/Network'}). Check Cashfree dashboard manually. Error: ${cashfreeError.message}`,
+            submissionToken: null,
+            submissionLeaseExpiresAt: null,
+          },
+        }
+      );
 
       throw new ApiError(
         500,
@@ -1116,64 +1283,130 @@ const getDecryptedBankDetails = asyncHandler(async (req, res) => {
 
 /**
  * PATCH /api/v1/admin/withdrawals/:id/mark-complete
- * Marks a "Processing" withdrawal as "Completed".
- * Used for indeterminate Cashfree payouts where ops team confirmed the money reached the user.
+ * Marks a "Processing" or stuck "Approved" (Awaiting Bank/CF) withdrawal as "Completed".
+ * Used when ops team verifies on bank/Cashfree dashboard that the transfer actually succeeded.
  */
 const markWithdrawalComplete = asyncHandler(async (req, res) => {
   const { id } = req.params;
+  const { utrNumber } = req.body || {};
 
-  const withdrawal = await WithdrawalRequest.findOneAndUpdate(
-    { _id: id, status: "Processing" },
-    {
-      status: "Completed",
-      adminNote: "Manually marked as completed after ops verification",
-      processedBy: req.user._id,
-      processedAt: new Date()
-    },
-    { new: true }
-  );
-
-  if (!withdrawal) {
-    throw new ApiError(400, "Withdrawal is not in Processing state or does not exist.");
+  let cleanedUtr = null;
+  if (utrNumber !== undefined && utrNumber !== null && String(utrNumber).trim() !== "") {
+    cleanedUtr = String(utrNumber).trim();
+    const utrRegex = /^[a-zA-Z0-9]{12,22}$/;
+    if (!utrRegex.test(cleanedUtr)) {
+      throw new ApiError(400, "Invalid UTR format. Must be 12-22 alphanumeric characters.");
+    }
   }
-
-  await WalletTransaction.findOneAndUpdate(
-    { transactionId: withdrawal.withdrawId },
-    { status: "success" }
-  );
-
-  await logAdminAction(req, req.user._id, "UPDATE", `WITHDRAWAL_MARKED_COMPLETE: ${withdrawal.withdrawId}`);
-
-  return res.status(200).json(
-    new ApiResponse(200, true, "Withdrawal marked as completed successfully")
-  );
-});
-
-/**
- * PATCH /api/v1/admin/withdrawals/:id/manual-refund
- * Refunds a "Processing" withdrawal back to the user's wallet.
- * Used for indeterminate Cashfree payouts where ops team confirmed the money DID NOT reach the user.
- */
-const manualRefundWithdrawal = asyncHandler(async (req, res) => {
-  const { id } = req.params;
 
   const session = await mongoose.startSession();
   session.startTransaction();
 
   try {
+    const now = new Date();
+    const updateFields = {
+      status: "Completed",
+      adminNote: "Manually marked as completed after ops verification",
+      processedBy: req.user._id,
+      processedAt: now,
+      submissionToken: null,
+      submissionLeaseExpiresAt: null,
+    };
+    if (cleanedUtr) {
+      updateFields.utrNumber = cleanedUtr;
+    }
+
     const withdrawal = await WithdrawalRequest.findOneAndUpdate(
-      { _id: id, status: "Processing" },
+      buildManualResolutionFilter(id, now),
+      { $set: updateFields },
+      { new: true, session }
+    );
+
+    if (!withdrawal) {
+      const existing = await WithdrawalRequest.findById(id)
+        .select("status submissionToken submissionLeaseExpiresAt")
+        .session(session);
+      if (hasActiveSubmissionLease(existing, now)) {
+        throw new ApiError(
+          409,
+          "An active payout submission is in progress for this withdrawal. Please wait until it finishes before marking complete."
+        );
+      }
+      throw new ApiError(400, "Withdrawal is not in Processing/Approved state or does not exist.");
+    }
+
+    await WalletTransaction.findOneAndUpdate(
+      { transactionId: withdrawal.withdrawId },
+      { status: "success" },
+      { session }
+    );
+
+    await logAdminAction(
+      req,
+      req.user._id,
+      "UPDATE",
+      `WITHDRAWAL_MARKED_COMPLETE: ${withdrawal.withdrawId}${cleanedUtr ? ` (UTR: ${cleanedUtr})` : ""}`
+    );
+
+    await session.commitTransaction();
+
+    return res.status(200).json(
+      new ApiResponse(200, true, "Withdrawal marked as completed successfully")
+    );
+  } catch (error) {
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
+    throw error;
+  } finally {
+    session.endSession();
+  }
+});
+
+/**
+ * PATCH /api/v1/admin/withdrawals/:id/manual-refund
+ * Refunds a "Processing" or stuck "Approved" (Awaiting Bank/CF) withdrawal back to the user's wallet.
+ * Used when ops team verifies on Cashfree/bank that the transfer never went through or failed.
+ */
+const manualRefundWithdrawal = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { reason } = req.body || {};
+  const rejectionReason =
+    typeof reason === "string" && reason.trim().length >= 5
+      ? reason.trim()
+      : "Manually refunded after ops verification of gateway failure";
+
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
+  try {
+    const now = new Date();
+    const withdrawal = await WithdrawalRequest.findOneAndUpdate(
+      buildManualResolutionFilter(id, now),
       {
-        status: "Rejected",
-        rejectionReason: "Manually refunded after ops verification of gateway failure",
-        processedBy: req.user._id,
-        processedAt: new Date()
+        $set: {
+          status: "Rejected",
+          rejectionReason,
+          processedBy: req.user._id,
+          processedAt: now,
+          submissionToken: null,
+          submissionLeaseExpiresAt: null,
+        },
       },
       { session, new: true }
     );
 
     if (!withdrawal) {
-      throw new ApiError(400, "Withdrawal is not in Processing state or does not exist.");
+      const existing = await WithdrawalRequest.findById(id)
+        .select("status submissionToken submissionLeaseExpiresAt")
+        .session(session);
+      if (hasActiveSubmissionLease(existing, now)) {
+        throw new ApiError(
+          409,
+          "An active payout submission is in progress for this withdrawal. Please wait until it finishes before refunding manually."
+        );
+      }
+      throw new ApiError(400, "Withdrawal is not in Processing/Approved state or does not exist.");
     }
 
     // 1. Refund full requested amount to wallet
@@ -1187,13 +1420,13 @@ const manualRefundWithdrawal = asyncHandler(async (req, res) => {
     await WalletTransaction.create([{
       userId: withdrawal.userId,
       transactionId: `${withdrawal.withdrawId}-MANUAL-REFUND`,
-      type: "ORDER_REFUND", // Requested by user
+      type: "ORDER_REFUND",
       totalAmount: withdrawal.amount,
       depositAmount: withdrawal.amount,
       gatewayFee: 0,
       gst: 0,
       status: "success",
-      description: `Manual refund: payout failed for ${withdrawal.withdrawId}`
+      description: `Manual refund (${rejectionReason}): ${withdrawal.withdrawId}`
     }], { session });
 
     // 3. Mark original withdrawal WalletTransaction as failed
@@ -1212,14 +1445,381 @@ const manualRefundWithdrawal = asyncHandler(async (req, res) => {
     );
 
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) {
+      await session.abortTransaction();
+    }
     throw error;
   } finally {
     session.endSession();
   }
 });
 
+/**
+ * POST /api/v1/admin/withdrawals/:id/sync-status
+ * Queries Cashfree V2 Transfers API for an Approved/Processing payout and updates DB atomically.
+ */
+const syncWithdrawalStatus = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new ApiError(400, "Invalid withdrawal ID");
+  }
+
+  const withdrawal = await WithdrawalRequest.findById(id);
+  if (!withdrawal) {
+    throw new ApiError(404, "Withdrawal request not found");
+  }
+
+  const result = await reconcileWithdrawalWithCashfree(withdrawal);
+
+  if (result.changed) {
+    await logAdminAction(
+      req,
+      req.user._id,
+      "UPDATE",
+      `CASHFREE_STATUS_SYNC (${withdrawal.withdrawId}): updated to ${result.status}`
+    );
+  }
+
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      true,
+      result.changed
+        ? `Synced with Cashfree: status updated to ${result.status}`
+        : result.message || `Status verified with Cashfree: ${result.status}`,
+      {
+        status: result.status,
+        changed: result.changed,
+        cashfreeStatus: result.cashfree?.status || null,
+        cashfreeCode: result.cashfree?.statusCode || null,
+        cashfreeDescription: result.cashfree?.statusDescription || null,
+        utrNumber: result.withdrawal?.utrNumber || withdrawal.utrNumber || null,
+      }
+    )
+  );
+});
+
+/**
+ * GET /api/v1/admin/stocks/:stockId/history
+ * Returns Turso historical price points for a stock (newest first).
+ */
+const getAdminStockHistory = asyncHandler(async (req, res) => {
+  const { stockId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(stockId)) {
+    throw new ApiError(400, "Invalid stock ID format");
+  }
+
+  const stock = await Stock.findById(stockId).select("name currentPrice previousPrice");
+  if (!stock) {
+    throw new ApiError(404, "Stock not found");
+  }
+
+  const history = isTursoConfigured() ? await listTursoHistoryForAdmin(stockId, 1000) : [];
+
+  return res.status(200).json(
+    new ApiResponse(200, true, "Stock price history fetched successfully", {
+      stock: { _id: stock._id, name: stock.name, currentPrice: stock.currentPrice },
+      tursoEnabled: isTursoConfigured(),
+      history,
+    })
+  );
+});
+
+/**
+ * POST /api/v1/admin/stocks/:stockId/history
+ * Bulk upserts weekly/daily price history points (date: YYYY-MM-DD, price: paise) into Turso.
+ */
+const upsertStockPriceHistory = asyncHandler(async (req, res) => {
+  const { stockId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(stockId)) {
+    throw new ApiError(400, "Invalid stock ID format");
+  }
+  if (!isTursoConfigured()) {
+    throw new ApiError(503, "Turso database is not configured on the server");
+  }
+
+  const stock = await Stock.findById(stockId);
+  if (!stock) {
+    throw new ApiError(404, "Stock not found");
+  }
+
+  const rawEntries = Array.isArray(req.body.entries)
+    ? req.body.entries
+    : [{ date: req.body.date, price: req.body.price, source: req.body.source }];
+
+  const todayUtcMs = toUtcDayStartMs(new Date());
+  for (const item of rawEntries) {
+    const dayMs = toUtcDayStartMs(item.date);
+    if (dayMs == null) {
+      throw new ApiError(400, `Invalid calendar date: ${item.date}`);
+    }
+    if (dayMs > todayUtcMs) {
+      throw new ApiError(400, `Future date is not allowed: ${item.date}`);
+    }
+  }
+
+  const count = await upsertTursoBulkHistory(
+    stock._id,
+    rawEntries,
+    req.body.source || (rawEntries.length > 1 ? "weekly_import" : "admin_backfill")
+  );
+
+  const history = await listTursoHistoryForAdmin(stock._id, 1000);
+
+  await logAdminAction(
+    req,
+    req.user?._id || req.session?.userId,
+    "UPDATE_STOCK",
+    `Upserted ${count} Turso price history point(s) for ${stock.name}`
+  );
+
+  return res.status(200).json(
+    new ApiResponse(200, true, `Saved ${count} historical price point(s) in Turso`, {
+      count,
+      history,
+    })
+  );
+});
+
+/**
+ * DELETE /api/v1/admin/stocks/:stockId/history/:historyId
+ * Removes a specific historical price point from Turso.
+ */
+const deleteAdminStockHistoryPoint = asyncHandler(async (req, res) => {
+  const { stockId, historyId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(stockId)) {
+    throw new ApiError(400, "Invalid stock ID format");
+  }
+  if (!isTursoConfigured()) {
+    throw new ApiError(503, "Turso database is not configured on the server");
+  }
+
+  const deleted = await deleteTursoHistoryPoint(stockId, historyId);
+  if (!deleted) {
+    throw new ApiError(404, "Price history point not found");
+  }
+
+  return res.status(200).json(
+    new ApiResponse(200, true, "Price history point removed successfully", { deletedId: historyId })
+  );
+});
+
+/**
+ * GET /api/v1/admin/verify
+ * Authoritative session + role check endpoint guarded by checkAuthentication + requireRole("admin", "executive_admin").
+ */
+const verifyAdminSession = asyncHandler(async (req, res) => {
+  return res.status(200).json(
+    new ApiResponse(200, true, "Admin session verified", {
+      isAdmin: true,
+      isSuperAdmin: req.user.role === "admin",
+      userId: req.user._id,
+      role: req.user.role,
+    })
+  );
+});
+
+/**
+ * GET /api/v1/admin/admins
+ * Super Admin ONLY: lists all admin staff (Super Admin & Executive Admin) plus optional candidate search.
+ */
+const getAllAdmins = asyncHandler(async (req, res) => {
+  const rawSearch = String(req.query.search || "").trim();
+
+  const staffDocs = await User.find({
+    role: { $in: ["admin", "executive_admin"] },
+  })
+    .select("+pin -password -refreshToken -__v")
+    .sort({ role: 1, createdAt: 1 })
+    .lean();
+
+  const sanitizeStaff = (u) => ({
+    _id: u._id,
+    name: u.name || "Unnamed User",
+    email: u.email || null,
+    phone: u.phone || null,
+    role: u.role,
+    verified_phone: Boolean(u.verified_phone),
+    verified_email: Boolean(u.verified_email),
+    isBanned: Boolean(u.isBanned),
+    accountStatus: u.accountStatus || "Active",
+    hasPin: Boolean(u.pin),
+    createdAt: u.createdAt,
+  });
+
+  const staff = staffDocs.map(sanitizeStaff);
+
+  let candidates = [];
+  if (rawSearch) {
+    const escaped = rawSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(escaped, "i");
+    const matched = await User.find({
+      role: "user",
+      $or: [{ phone: regex }, { email: regex }, { name: regex }],
+    })
+      .select("+pin -password -refreshToken -__v")
+      .limit(10)
+      .lean();
+    candidates = matched.map(sanitizeStaff);
+  }
+
+  return res.status(200).json(
+    new ApiResponse(200, true, "Admin staff fetched successfully", {
+      staff,
+      candidates,
+    })
+  );
+});
+
+const SUPER_ADMIN_ROLE_GUARD_ID = "super_admin_role_guard";
+
+const ensureSuperAdminRoleGuard = async () => {
+  try {
+    await AdminRoleGuard.updateOne(
+      { _id: SUPER_ADMIN_ROLE_GUARD_ID },
+      { $setOnInsert: { seq: 0, updatedAt: new Date() } },
+      { upsert: true }
+    );
+  } catch (err) {
+    // Ignore duplicate-key race on cold start; another request inserted the singleton doc first.
+    if (err?.code !== 11000) throw err;
+  }
+};
+
+/**
+ * PATCH /api/v1/admin/admins/:userId/role
+ * Super Admin ONLY: promote/demote user between user, executive_admin, and admin (Super Admin).
+ */
+const updateUserAdminRole = asyncHandler(async (req, res) => {
+  const { userId } = req.params;
+  const { role } = req.body;
+
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    throw new ApiError(400, "Invalid user ID format");
+  }
+
+  if (!["user", "executive_admin", "admin"].includes(role)) {
+    throw new ApiError(400, "Invalid role specified");
+  }
+
+  // Ensure the singleton guard document exists before starting the transaction so
+  // concurrent role changes always conflict cleanly on an existing document (WriteConflict 112).
+  await ensureSuperAdminRoleGuard();
+
+  const roleResult = await withRetryableSession(async (session) => {
+    // Shared write-conflict serialization point across all admin role transitions.
+    // MongoDB snapshot isolation cannot detect write skew across separate User docs
+    // from countDocuments() alone; updating this singleton doc inside the transaction
+    // forces concurrent demotions to serialize and replay.
+    await AdminRoleGuard.findOneAndUpdate(
+      { _id: SUPER_ADMIN_ROLE_GUARD_ID },
+      { $inc: { seq: 1 }, $set: { updatedAt: new Date() } },
+      { new: true, session }
+    );
+
+    const targetUser = await User.findById(userId).select("+pin").session(session);
+    if (!targetUser) {
+      throw new ApiError(404, "User not found");
+    }
+
+    if (String(targetUser._id) === String(req.user._id) && role !== "admin") {
+      throw new ApiError(400, "You cannot demote your own Super Admin account.");
+    }
+
+    const oldRole = targetUser.role || "user";
+    if (oldRole === role) {
+      return {
+        commit: false,
+        payload: {
+          unchanged: true,
+          user: {
+            _id: targetUser._id,
+            role: targetUser.role,
+          },
+        },
+      };
+    }
+
+    if (oldRole === "admin" && role !== "admin") {
+      const superAdminCount = await User.countDocuments({ role: "admin" }).session(session);
+      if (superAdminCount <= 1) {
+        throw new ApiError(400, "Cannot demote the last remaining Super Admin.");
+      }
+    }
+
+    if (role === "admin" || role === "executive_admin") {
+      if (targetUser.isBanned || targetUser.accountStatus === "Closed" || targetUser.accountStatus === "OnHold") {
+        throw new ApiError(400, "Cannot grant admin access to a banned, closed, or on-hold account.");
+      }
+      if (!targetUser.verified_phone || !targetUser.pin) {
+        throw new ApiError(
+          400,
+          "User must have a verified phone number and an OTX PIN set before receiving admin access."
+        );
+      }
+    }
+
+    targetUser.role = role;
+    await targetUser.save({ session });
+
+    return {
+      commit: true,
+      payload: {
+        unchanged: false,
+        oldRole,
+        user: {
+          _id: targetUser._id,
+          name: targetUser.name,
+          phone: targetUser.phone,
+          email: targetUser.email,
+          role: targetUser.role,
+        },
+      },
+    };
+  });
+
+  if (roleResult.unchanged) {
+    return res.status(200).json(
+      new ApiResponse(200, true, `User already holds role '${role}'`, roleResult.user)
+    );
+  }
+
+  const { oldRole, user: updatedUser } = roleResult;
+
+  // Revoke any existing session so role upgrade/downgrade takes effect immediately on next request
+  try {
+    const existingSid = await valkey.get(`user_session:${updatedUser._id}`);
+    if (existingSid) {
+      await valkey.del(`OTX:${existingSid}`);
+    }
+    await valkey.del(`user_session:${updatedUser._id}`);
+  } catch (err) {
+    console.error("Failed to revoke session after role update:", err?.message || err);
+  }
+
+  const labelMap = {
+    admin: "Super Admin",
+    executive_admin: "Executive Admin",
+    user: "Standard User",
+  };
+
+  await logAdminAction(
+    req,
+    req.user._id,
+    "ROLE_CHANGE",
+    `Changed role for ${updatedUser.name || updatedUser.phone || updatedUser.email || updatedUser._id} (${updatedUser.phone || "no-phone"}) from ${labelMap[oldRole] || oldRole} to ${labelMap[role]}`
+  );
+
+  return res.status(200).json(
+    new ApiResponse(200, true, `Role updated to ${labelMap[role]} successfully`, updatedUser)
+  );
+});
+
 export {
+  verifyAdminSession,
+  getAllAdmins,
+  updateUserAdminRole,
   getDashboardStats,
   getEnquiries,
   getRecentUsers,
@@ -1241,5 +1841,9 @@ export {
   approveWithdrawal,
   getDecryptedBankDetails,
   markWithdrawalComplete,
-  manualRefundWithdrawal
+  manualRefundWithdrawal,
+  syncWithdrawalStatus,
+  getAdminStockHistory,
+  upsertStockPriceHistory,
+  deleteAdminStockHistoryPoint
 };

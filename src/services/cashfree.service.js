@@ -35,7 +35,7 @@ cashfreeClient.interceptors.request.use((config) => {
  * @param {object} customer - Customer details object { id, phone, email, name }
  * @returns {promise<object>} - Order creation API response containing payment_session_id
  */
-export async function createCashfreeOrder(orderId, amountInRupees, customer) {
+export async function createCashfreeOrder(orderId, amountInRupees, customer, expiryInput = 16) {
   const url = `${getCashfreeUrl()}/orders`;
   const appId = process.env.CASHFREE_APP_ID;
   const secretKey = process.env.CASHFREE_SECRET_KEY;
@@ -44,10 +44,15 @@ export async function createCashfreeOrder(orderId, amountInRupees, customer) {
     throw new Error("Cashfree environment variables (CASHFREE_APP_ID or CASHFREE_SECRET_KEY) are not configured.");
   }
 
+  const expiryDate =
+    expiryInput instanceof Date ? expiryInput : new Date(Date.now() + expiryInput * 60 * 1000);
+  const expiryTime = expiryDate.toISOString();
+
   const payload = {
     order_id: orderId,
     order_amount: amountInRupees,
     order_currency: "INR",
+    order_expiry_time: expiryTime,
     customer_details: {
       customer_id: customer.id.toString(),
       customer_phone: customer.phone,
@@ -70,7 +75,23 @@ export async function createCashfreeOrder(orderId, amountInRupees, customer) {
 
   const response = await cashfreeClient.post(url, payload);
 
-  return response.data;
+  return {
+    ...response.data,
+    order_expiry_time: response.data?.order_expiry_time || expiryTime,
+  };
+}
+
+/**
+ * Fetches all payment attempts recorded by Cashfree PG for an order.
+ * @param {string} orderId - Unique order ID
+ * @returns {Promise<Array>} - Array of Cashfree payment objects
+ */
+export async function fetchCashfreeOrderPayments(orderId, { timeout = 10000, signal } = {}) {
+  const url = `${getCashfreeUrl()}/orders/${encodeURIComponent(orderId)}/payments`;
+  const config = { timeout };
+  if (signal) config.signal = signal;
+  const response = await cashfreeClient.get(url, config);
+  return Array.isArray(response.data) ? response.data : [];
 }
 
 /**
@@ -99,5 +120,11 @@ export function verifyCashfreeSignature(signature, rawBodyString, timestamp) {
     .update(data)
     .digest("base64");
 
-  return computedSignature === signature;
+  const sigBuf = Buffer.from(String(signature));
+  const computedBuf = Buffer.from(computedSignature);
+  if (sigBuf.length !== computedBuf.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(sigBuf, computedBuf);
 }

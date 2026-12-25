@@ -1,4 +1,4 @@
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import RedisStore from "rate-limit-redis";
 import { valkey } from "../db/valkey.js";
 
@@ -6,10 +6,36 @@ const defaultHandler = (req, res, next, options) => {
   res.status(options.statusCode).json({ message: options.message });
 };
 
-// Global limiter: 1000 requests per 15 minutes
+const getSafeIp = (req) => {
+  const rawIp = req.ip || req.socket?.remoteAddress || "127.0.0.1";
+  return ipKeyGenerator(rawIp);
+};
+
+const isSessionBoundOtpRoute = (req) => {
+  const path = String(req.path || "");
+  return path.endsWith("/send-verification-otp") || path.endsWith("/send-email-otp");
+};
+
+const getAuthScopeKey = (req) => {
+  const ip = getSafeIp(req);
+  const sessionUserId = req.user?._id || req.session?.userId;
+
+  // Authenticated/session-bound routes (checkAuthentication sets req.user) must key
+  // by userId so request body fields cannot split or override the session's quota.
+  if (req.user?._id || (sessionUserId && isSessionBoundOtpRoute(req))) {
+    return `${ip}:${String(sessionUserId)}`;
+  }
+
+  const rawPhone = req.body?.phone ? String(req.body.phone).replace(/\D/g, "").slice(-10) : "";
+  const rawEmail = req.body?.email ? String(req.body.email).trim().toLowerCase() : "";
+  const target = rawPhone || rawEmail || (sessionUserId ? String(sessionUserId) : "") || "anon";
+  return `${ip}:${target}`;
+};
+
+// Global limiter: 2500 requests per 15 minutes (supports 100+ users behind shared NAT/Wi-Fi)
 export const globalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 1000, // Increased to 1000 to prevent blocking legitimate users navigating the SPA
+  max: 2500,
   standardHeaders: true,
   legacyHeaders: false,
   handler: defaultHandler,
@@ -21,30 +47,33 @@ export const globalLimiter = rateLimit({
   }),
 });
 
-// OTP limiter: 3 requests per 5 minutes
+// OTP limiter: 3 requests per 5 minutes scoped per IP+target so 100 concurrent users on shared Wi-Fi aren't blocked
 export const otpLimiter = rateLimit({
   windowMs: 5 * 60 * 1000,
   max: 3,
   standardHeaders: true,
   legacyHeaders: false,
   handler: defaultHandler,
-  message: "Too many OTP requests, please try again after 5 minutes",
+  message: "Too many OTP requests for this account, please try again after 5 minutes",
   skip: (req) => req.method === "OPTIONS", // Exclude CORS preflight requests
+  keyGenerator: getAuthScopeKey,
   store: new RedisStore({
     sendCommand: (...args) => valkey.call(...args),
     prefix: "rl:otp:", // Unique prefix
   }),
 });
 
-// Auth limiter: 5 requests per 5 minutes
+// Auth limiter: 5 FAILED attempts per 5 minutes scoped per IP+target (successful logins do not consume quota)
 export const authLimiter = rateLimit({
   windowMs: 5 * 60 * 1000,
   max: 5,
+  skipSuccessfulRequests: true,
   standardHeaders: true,
   legacyHeaders: false,
   handler: defaultHandler,
-  message: "Too many authentication attempts, please try again later 5 minutes",
+  message: "Too many failed login attempts, please try again after 5 minutes",
   skip: (req) => req.method === "OPTIONS", // Exclude CORS preflight requests
+  keyGenerator: getAuthScopeKey,
   store: new RedisStore({
     sendCommand: (...args) => valkey.call(...args),
     prefix: "rl:auth:", // Unique prefix
@@ -60,11 +89,7 @@ export const withdrawalLimiter = rateLimit({
   handler: defaultHandler,
   message: "Too many withdrawal requests, please try again after 1 hour",
   skip: (req) => req.method === "OPTIONS", // Exclude CORS preflight requests
-  keyGenerator: (req) => {
-    // Limit per user account rather than IP if logged in, prevents shared IP blocking
-    const ipFallback = req.headers["x-forwarded-for"] || req.socket.remoteAddress;
-    return req.session?.userId || req.user?._id || `fallback-ip-${ipFallback}`;
-  },
+  keyGenerator: (req) => req.session?.userId || req.user?._id || `fallback-ip-${getSafeIp(req)}`,
   store: new RedisStore({
     sendCommand: (...args) => valkey.call(...args),
     prefix: "rl:withdrawal:", // Unique prefix
@@ -80,17 +105,14 @@ export const pinChangeLimiter = rateLimit({
   handler: defaultHandler,
   message: "Too many PIN change attempts. Try again after 1 hour.",
   skip: (req) => req.method === "OPTIONS", // Exclude CORS preflight requests
-  keyGenerator: (req) => {
-    const ipFallback = req.headers["x-forwarded-for"] || req.socket.remoteAddress;
-    return req.session?.userId || req.user?._id || `fallback-ip-${ipFallback}`;
-  },
+  keyGenerator: (req) => req.session?.userId || req.user?._id || `fallback-ip-${getSafeIp(req)}`,
   store: new RedisStore({
     sendCommand: (...args) => valkey.call(...args),
     prefix: "rl:pinchange:", // Unique prefix
   }),
 });
 
-// KYC Verification limiter: 3 requests per 1 hour
+// KYC Verification limiter: 10 requests per 1 hour
 export const kycVerifyLimiter = rateLimit({
   windowMs: 60 * 60 * 1000,
   max: 10,
@@ -99,10 +121,7 @@ export const kycVerifyLimiter = rateLimit({
   handler: defaultHandler,
   message: "Too many verification attempts. Try again in 1 hour.",
   skip: (req) => req.method === "OPTIONS", // Exclude CORS preflight requests
-  keyGenerator: (req) => {
-    const ipFallback = req.headers["x-forwarded-for"] || req.socket.remoteAddress;
-    return req.session?.userId || req.user?._id || `fallback-ip-${ipFallback}`;
-  },
+  keyGenerator: (req) => req.session?.userId || req.user?._id || `fallback-ip-${getSafeIp(req)}`,
   store: new RedisStore({
     sendCommand: (...args) => valkey.call(...args),
     prefix: "rl:kycverify:", // Unique prefix

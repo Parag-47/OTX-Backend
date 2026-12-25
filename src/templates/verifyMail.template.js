@@ -1,30 +1,35 @@
-import SHARED_STYLES, { OTX_LOGO_URL } from "./sharedStyle.js";
+import { escapeHtml, renderEmailLayout } from "./sharedStyle.js";
 
 export default function EMAIL_VERIFICATION_TEMPLATE(link) {
-  return `<!DOCTYPE html>
-  <html lang="en">
-  <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>Email Verification</title>
-      ${SHARED_STYLES}
-  </head>
-  <body>
-      <div class="email-container">
-          <div class="header">
-              <img src="${OTX_LOGO_URL}" alt="OneTimex Logo" style="max-height: 50px; width: auto; object-fit: contain;">
-          </div>
-          <div class="content">
-              <h1>Welcome to OneTimex</h1>
-              <p>We are excited to have you on board. To complete your registration, please verify your email address by clicking the button below:</p>
-              <a href="${link}" class="button">Verify Your Email</a>
-              <p>If you didn't create an account on <strong>OneTimex.in</strong>, you can safely ignore this email.</p>
-          </div>
-          <p class="footer">
-              Need help? Contact us at <a href="mailto:connect@onetimex.in" style="color: #007bff;">connect@onetimex.in</a><br>
-              © 2026 OneTimex. All rights reserved.
-          </p>
-      </div>
-  </body>
-  </html>`;
+  const safeLink = escapeHtml(link);
+
+  const bodyHtml = `
+    <p style="margin:0 0 22px 0;font-size:15px;color:#475569;line-height:1.6;">
+      Welcome to <strong>OneTimeX</strong>. Please confirm your email address by clicking the secure verification button below:
+    </p>
+
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 22px 0;">
+      <tr>
+        <td align="center">
+          <a href="${safeLink}" style="display:inline-block;background-color:#2563eb;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;padding:13px 30px;border-radius:10px;">
+            Verify Email Address
+          </a>
+        </td>
+      </tr>
+    </table>
+
+    <p style="margin:0;font-size:13px;color:#64748b;line-height:1.55;">
+      If you did not create an account on <strong>OneTimeX</strong>, you can safely ignore this message.
+    </p>
+  `;
+
+  return renderEmailLayout({
+    title: "Verify Your Email Address - OneTimeX",
+    preheader: "Confirm your email address to activate your OneTimeX account.",
+    badgeText: "Email Verification",
+    badgeBg: "#eff6ff",
+    badgeColor: "#1d4ed8",
+    heading: "Verify Your Email Address",
+    bodyHtml,
+  });
 }

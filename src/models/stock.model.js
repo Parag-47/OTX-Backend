@@ -1,4 +1,5 @@
 import mongoose, { Schema } from "mongoose";
+import { calculateMinimumSharesFromPaise } from "../utils/investment.utils.js";
 
 const stockSchema = new Schema(
   {
@@ -51,7 +52,6 @@ const stockSchema = new Schema(
     
     // --- Financial & Investment Metrics ---
     estimatedValuation: { type: String }, // e.g. "95,000 Cr"
-    minimumInvestmentShares: { type: Number, default: 50 },
     
     // --- IPO Status ---
     ipoStatusText: { type: String }, // e.g. "Expected to File DRHP"
@@ -80,6 +80,11 @@ const stockSchema = new Schema(
     toObject: { virtuals: true }
   }
 );
+
+// Virtual for dynamically computing minimum shares from ₹1,00,000 minimum investment rule
+stockSchema.virtual("minimumInvestmentShares").get(function () {
+  return calculateMinimumSharesFromPaise(this.currentPrice);
+});
 
 // Virtual for auto-calculating price change
 stockSchema.virtual("priceChange").get(function () {

@@ -19,7 +19,7 @@ const cookieOptions = {
   secure: process.env.NODE_ENV === "production", //Always Set True In Production Very Important******
   sameSite: "lax",
   domain: process.env.NODE_ENV === "production" ? ".onetimex.in" : undefined,
-  maxAge: 1000 * 60 * 60 * 24,
+  maxAge: 1000 * 60 * 30,
 };
 
 const sessionOptions = {
@@ -27,9 +27,9 @@ const sessionOptions = {
   store: valkeyStore,
   resave: false, // required: force lightweight session keep alive (touch)
   saveUninitialized: false, // false recommended: only save session when data exists
+  rolling: true,
   secret: process.env.SESSION_SECRET,
   cookie: cookieOptions,
-  // maxAge: 1000 * 60 * 60 * 24, // Max age should be in cookies option
 };
 
 const app = express();
@@ -116,7 +116,8 @@ app.use(
 app.use((req, res, next) => {
   if (
     req.path === "/api/v1/user/wallet/webhook" ||
-    req.path === "/api/v1/webhooks/whatsapp"
+    req.path === "/api/v1/webhooks/whatsapp" ||
+    req.path === "/api/v1/webhooks/whatsapp/webhook"
   ) {
     return next();
   }

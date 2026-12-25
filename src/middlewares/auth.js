@@ -64,6 +64,10 @@ const requireVerified = asyncHandler(async (req, res, next) => {
   next();
 });
 
+export const ADMIN_ROLES = ["admin", "executive_admin"];
+
+export const isAdminRole = (role) => ADMIN_ROLES.includes(role);
+
 const requireRole = (...roles) =>
   asyncHandler(async (req, _res, next) => {
     if (!roles.includes(req.user?.role)) {

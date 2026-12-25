@@ -631,11 +631,11 @@ const addStockSchema = {
       },
     },
     currentPrice: {
-      type: "number",
-      exclusiveMinimum: 0,
+      type: "integer",
+      minimum: 1,
       errorMessage: {
-        type: "Current price must be a number",
-        exclusiveMinimum: "Current price must be greater than 0",
+        type: "Current price must be an integer (in paise)",
+        minimum: "Current price must be greater than 0",
       },
     },
     availableQuantity: {
@@ -659,7 +659,6 @@ const addStockSchema = {
     employees: { type: "string" },
     websiteUrl: { type: "string" },
     estimatedValuation: { type: "string" },
-    minimumInvestmentShares: { type: "number" },
     ipoStatusText: { type: "string" },
     ipoTimeline: { type: "string" },
     tag: { type: "string" },
@@ -713,11 +712,11 @@ const updateStockSchema = {
       },
     },
     currentPrice: {
-      type: "number",
-      exclusiveMinimum: 0,
+      type: "integer",
+      minimum: 1,
       errorMessage: {
-        type: "Current price must be a number",
-        exclusiveMinimum: "Current price must be greater than 0",
+        type: "Current price must be an integer (in paise)",
+        minimum: "Current price must be greater than 0",
       },
     },
     availableQuantity: {
@@ -739,7 +738,6 @@ const updateStockSchema = {
     employees: { type: "string" },
     websiteUrl: { type: "string" },
     estimatedValuation: { type: "string" },
-    minimumInvestmentShares: { type: "number", minimum: 1 },
     ipoStatusText: { type: "string" },
     ipoTimeline: { type: "string" },
     tag: { type: "string" },
@@ -1071,4 +1069,88 @@ const verifyEmailOtpSchema = {
 
 export const validateSendEmailOtp = ajv.compile(sendEmailOtpSchema);
 export const validateVerifyEmailOtp = ajv.compile(verifyEmailOtpSchema);
+
+// ==================== TURSO STOCK PRICE HISTORY UPSERT SCHEMA ====================
+const historyPointSchema = {
+  type: "object",
+  properties: {
+    date: {
+      type: "string",
+      pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+      errorMessage: {
+        pattern: "Date must be in YYYY-MM-DD format",
+      },
+    },
+    price: {
+      type: "integer",
+      minimum: 1,
+      errorMessage: {
+        type: "Price must be an integer (in paise)",
+        minimum: "Price must be greater than 0",
+      },
+    },
+    source: {
+      type: "string",
+      enum: ["weekly_import", "admin_backfill", "admin_update"],
+    },
+  },
+  required: ["date", "price"],
+  additionalProperties: false,
+  errorMessage: {
+    required: {
+      date: "Date (YYYY-MM-DD) is required",
+      price: "Price (in paise) is required",
+    },
+    additionalProperties: "Unknown field(s) in price history point",
+  },
+};
+
+const upsertStockHistorySchema = {
+  type: "object",
+  properties: {
+    entries: {
+      type: "array",
+      minItems: 1,
+      maxItems: 1000,
+      items: historyPointSchema,
+    },
+    date: historyPointSchema.properties.date,
+    price: historyPointSchema.properties.price,
+    source: historyPointSchema.properties.source,
+  },
+  anyOf: [
+    { required: ["entries"] },
+    { required: ["date", "price"] },
+  ],
+  additionalProperties: false,
+  errorMessage: {
+    additionalProperties: "Unknown field(s) provided",
+  },
+};
+
+export const validateUpsertStockHistory = ajv.compile(upsertStockHistorySchema);
+
+// ==================== ADMIN ROLE MANAGEMENT SCHEMA ====================
+const updateAdminRoleSchema = {
+  type: "object",
+  properties: {
+    role: {
+      type: "string",
+      enum: ["user", "executive_admin", "admin"],
+      errorMessage: {
+        enum: "Role must be one of: user, executive_admin, admin",
+      },
+    },
+  },
+  required: ["role"],
+  additionalProperties: false,
+  errorMessage: {
+    required: {
+      role: "Role is required",
+    },
+    additionalProperties: "Unknown field(s) provided",
+  },
+};
+
+export const validateUpdateAdminRole = ajv.compile(updateAdminRoleSchema);
 

@@ -48,7 +48,7 @@ export const verifyWebhook = asyncHandler(async (req, res) => {
     return res.status(200).send(challenge);
   }
 
-  console.warn(`❌ Meta WhatsApp Webhook verification failed. Received mode='${mode}', token='${token}', Expected token='${verifyToken}'`);
+  console.warn(`❌ Meta WhatsApp Webhook verification failed. Received mode='${mode}'`);
   return res.status(403).json({ error: "Forbidden" });
 });
 

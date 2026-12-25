@@ -1,4 +1,5 @@
 import axios from "axios";
+import ApiError from "../utils/ApiError.js";
 
 const oauth2Endpoint = "https://accounts.google.com/o/oauth2/v2/auth?";
 const CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
@@ -33,7 +34,7 @@ async function getGoogleOAuthTokens(code) {
     return tokenExchangeResponse.data;
   } catch (error) {
     console.log("Error In getGoogleOAuthTokens: ", error);
-    throw new ApiError("Something Went Wrong While Fetching OAuth Tokens");
+    throw new ApiError(500, "Something Went Wrong While Fetching OAuth Tokens");
   }
 }
 
