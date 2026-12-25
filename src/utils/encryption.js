@@ -1,10 +1,14 @@
 import crypto from "crypto";
 
-// Ensure AES_SECRET_KEY is available and exactly 32 bytes
-const AES_SECRET_KEY = process.env.AES_SECRET_KEY;
-if (!AES_SECRET_KEY || Buffer.byteLength(AES_SECRET_KEY, "utf8") !== 32) {
-  throw new Error("CRITICAL STARTUP FAILURE: AES_SECRET_KEY must be exactly 32 bytes long.");
+const secretKey = process.env.AES_SECRET_KEY;
+
+if (!secretKey || !/^[a-fA-F0-9]{64}$/.test(secretKey)) {
+  throw new Error(
+    "CRITICAL STARTUP FAILURE: AES_SECRET_KEY must be 64 hexadecimal characters (32 bytes)."
+  );
 }
+
+const AES_SECRET_KEY = Buffer.from(secretKey, "hex");
 
 const ALGORITHM = "aes-256-gcm";
 
@@ -15,21 +19,16 @@ const ALGORITHM = "aes-256-gcm";
  */
 export function encrypt(text) {
   if (!text) return text;
-  
-  // Generate random Initialization Vector (16 bytes)
-  const iv = crypto.randomBytes(16);
-  
-  // Create cipher
-  const cipher = crypto.createCipheriv(ALGORITHM, Buffer.from(AES_SECRET_KEY), iv);
-  
-  // Encrypt the text
+
+  const iv = crypto.randomBytes(12);
+
+  const cipher = crypto.createCipheriv(ALGORITHM, AES_SECRET_KEY, iv);
+
   let encrypted = cipher.update(text, "utf8", "hex");
   encrypted += cipher.final("hex");
-  
-  // Get the auth tag (16 bytes)
+
   const authTag = cipher.getAuthTag().toString("hex");
-  
-  // Return IV, authTag, and encrypted data concatenated with colons
+
   return `${iv.toString("hex")}:${authTag}:${encrypted}`;
 }
 
@@ -40,21 +39,28 @@ export function encrypt(text) {
  */
 export function decrypt(hash) {
   if (!hash || !hash.includes(":")) return hash;
-  
+
   try {
     const parts = hash.split(":");
-    if (parts.length !== 3) throw new Error("Invalid hash format");
-    
+
+    if (parts.length !== 3) {
+      throw new Error("Invalid hash format");
+    }
+
     const iv = Buffer.from(parts[0], "hex");
     const authTag = Buffer.from(parts[1], "hex");
     const encryptedText = parts[2];
-    
-    const decipher = crypto.createDecipheriv(ALGORITHM, Buffer.from(AES_SECRET_KEY), Buffer.from(iv, 'hex'));
+
+    const decipher = crypto.createDecipheriv(ALGORITHM, AES_SECRET_KEY, iv, {
+      authTagLength: 16,
+    });
+
     decipher.setAuthTag(authTag);
-    
+
     let decrypted = decipher.update(encryptedText, "hex", "utf8");
+
     decrypted += decipher.final("utf8");
-    
+
     return decrypted;
   } catch (error) {
     console.error("Decryption error:", error.message);
@@ -69,8 +75,9 @@ export function decrypt(hash) {
  */
 export function hashDeterministic(text) {
   if (!text) return null;
+
   return crypto
-    .createHmac("sha256", Buffer.from(AES_SECRET_KEY))
+    .createHmac("sha256", AES_SECRET_KEY)
     .update(String(text).toUpperCase().trim())
     .digest("hex");
 }
