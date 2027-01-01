@@ -1805,11 +1805,14 @@ const verifyPaymentAndCredit = asyncHandler(async (req, res) => {
     throw new ApiError(404, "Transaction not found. Please contact support.");
   }
 
-  // 2. If already credited, just return the balance
+  // 2. If already credited, just return the balance & credited deposit amount
   if (txn.status === "success") {
     const wallet = await Wallet.findOne({ userId });
     return res.status(200).json(
-      new ApiResponse(200, true, "Already credited", { balance: wallet?.balance || 0 })
+      new ApiResponse(200, true, "Already credited", {
+        balance: wallet?.balance || 0,
+        creditedAmount: txn.depositAmount || 0,
+      })
     );
   }
 
@@ -1836,7 +1839,10 @@ const verifyPaymentAndCredit = asyncHandler(async (req, res) => {
       if (latestTxn?.status === "success") {
         const wallet = await Wallet.findOne({ userId });
         return res.status(200).json(
-          new ApiResponse(200, true, "Already credited", { balance: wallet?.balance || 0 })
+          new ApiResponse(200, true, "Already credited", {
+            balance: wallet?.balance || 0,
+            creditedAmount: latestTxn.depositAmount || 0,
+          })
         );
       }
       if (latestTxn?.status === "expired") {
@@ -1943,7 +1949,10 @@ const verifyPaymentAndCredit = asyncHandler(async (req, res) => {
 
   if (creditResult?.alreadyCredited) {
     return res.status(200).json(
-      new ApiResponse(200, true, "Already credited", { balance: creditResult.balance || 0 })
+      new ApiResponse(200, true, "Already credited", {
+        balance: creditResult.balance || 0,
+        creditedAmount: txn.depositAmount || 0,
+      })
     );
   }
 
@@ -1956,7 +1965,10 @@ const verifyPaymentAndCredit = asyncHandler(async (req, res) => {
   console.log(`[verify-payment] Credited ₹${(creditResult.creditedAmount || 0) / 100} to User ${userId} for ${orderId}`);
 
   return res.status(200).json(
-    new ApiResponse(200, true, "Wallet credited successfully!", { balance: creditResult.balance })
+    new ApiResponse(200, true, "Wallet credited successfully!", {
+      balance: creditResult.balance,
+      creditedAmount: txn.depositAmount || creditResult.creditedAmount || 0,
+    })
   );
 });
 
